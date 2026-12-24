@@ -118,6 +118,166 @@ DeviceTensor Qwen4Model::upload_tensor(const std::string& name, bool required) {
     gpu_allocs_.push_back(dt.ptr);
 
     const uint8_t* mptr = gguf_.tensor_ptr(*ti);
+
+    // Zero-extra-VRAM host SOA repacking for Q8_0 (qs then d -> LDG.128, 0 warp divergence!)
+    // and Q6_K (ql, qh, scales, d -> LDG.128+LDG.128, plus [4,2048]->[2048,4] interleaving for hc_*_up!)
+    bool repack_q8_soa = (dt.type == GGML_TYPE_Q8_0 && dt.ne2 == 1 && (dt.ne0 & 31) == 0 && dt.ne1 >= 1 &&
+                          name != "token_embd.weight");
+    bool repack_hc_up_q6k = (dt.type == GGML_TYPE_Q6_K && dt.ne2 == 1 && dt.ne0 == 256 && dt.ne1 == 8192 &&
+                             (name.find("hc_attn_up") != std::string::npos ||
+                              name.find("hc_ffn_up")  != std::string::npos ||
+                              name.find("output_hc_up") != std::string::npos));
+    bool repack_q6k_soa = (!repack_hc_up_q6k && dt.type == GGML_TYPE_Q6_K && dt.ne2 == 1 &&
+                           (dt.ne0 & 255) == 0 && dt.ne0 >= 1024 &&
+                           name != "token_embd.weight");
+    bool repack_moe_iq_soa = (dt.ne2 > 1 && (dt.ne0 & 255) == 0 && dt.ne0 >= 512 &&
+                              (dt.type == GGML_TYPE_IQ2_XS || dt.type == GGML_TYPE_IQ2_S ||
+                               dt.type == GGML_TYPE_IQ3_XXS || dt.type == GGML_TYPE_IQ4_XS));
+
+    if (repack_q8_soa || repack_hc_up_q6k || repack_q6k_soa) {
+        std::vector<uint8_t> raw(dt.nbytes);
+        if (mptr) {
+            std::memcpy(raw.data(), mptr, dt.nbytes);
+        } else if (!gguf_.read_tensor_slice(*ti, 0, raw.data(), dt.nbytes)) {
+            std::fprintf(stderr, "[qwen4-5090] Failed reading tensor %s for SOA repack\n", name.c_str());
+            std::abort();
+        }
+        std::vector<uint8_t> soa(dt.nbytes);
+        if (repack_q8_soa) {
+            size_t N = (size_t)dt.ne1, K = (size_t)dt.ne0, nb = K >> 5;
+            const block_q8_0* src = reinterpret_cast<const block_q8_0*>(raw.data());
+            int8_t*   dst_qs = reinterpret_cast<int8_t*>(soa.data());
+            uint16_t* dst_d  = reinterpret_cast<uint16_t*>(soa.data() + N * K);
+            for (size_t r = 0; r < N; ++r) {
+                for (size_t b = 0; b < nb; ++b) {
+                    const block_q8_0& blk = src[r * nb + b];
+                    std::memcpy(dst_qs + r * K + b * 32, blk.qs, 32);
+                    dst_d[r * nb + b] = blk.d;
+                }
+            }
+            dt.is_soa = true;
+        } else if (repack_hc_up_q6k) {
+            // [hc=4, D=2048] -> interleaved [D=2048, hc=4] SOA: ql[8192*128], qh[8192*64], sc[8192*16], d[8192]
+            const block_q6_K* src = reinterpret_cast<const block_q6_K*>(raw.data());
+            uint8_t*  dst_ql = soa.data();
+            uint8_t*  dst_qh = dst_ql + (size_t)8192 * 128;
+            int8_t*   dst_sc = reinterpret_cast<int8_t*>(dst_qh + (size_t)8192 * 64);
+            uint16_t* dst_d  = reinterpret_cast<uint16_t*>(dst_sc + (size_t)8192 * 16);
+            for (size_t d = 0; d < 2048; ++d) {
+                for (size_t c = 0; c < 4; ++c) {
+                    const block_q6_K& blk = src[c * 2048 + d];
+                    size_t dst_row = d * 4 + c;
+                    std::memcpy(dst_ql + dst_row * 128, blk.ql, 128);
+                    std::memcpy(dst_qh + dst_row * 64,  blk.qh, 64);
+                    std::memcpy(dst_sc + dst_row * 16,  blk.scales, 16);
+                    dst_d[dst_row] = blk.d;
+                }
+            }
+            dt.is_soa = true;
+            dt.is_hc_interleaved = true;
+        } else {
+            // Regular Q6_K [N, K] SOA: ql[N*nb*128], qh[N*nb*64], sc[N*nb*16], d[N*nb]
+            size_t N = (size_t)dt.ne1, nb = (size_t)dt.ne0 >> 8, tot = N * nb;
+            const block_q6_K* src = reinterpret_cast<const block_q6_K*>(raw.data());
+            uint8_t*  dst_ql = soa.data();
+            uint8_t*  dst_qh = dst_ql + tot * 128;
+            int8_t*   dst_sc = reinterpret_cast<int8_t*>(dst_qh + tot * 64);
+            uint16_t* dst_d  = reinterpret_cast<uint16_t*>(dst_sc + tot * 16);
+            for (size_t i = 0; i < tot; ++i) {
+                std::memcpy(dst_ql + i * 128, src[i].ql, 128);
+                std::memcpy(dst_qh + i * 64,  src[i].qh, 64);
+                std::memcpy(dst_sc + i * 16,  src[i].scales, 16);
+                dst_d[i] = src[i].d;
+            }
+            dt.is_soa = true;
+        }
+        CUDA_CHECK(cudaMemcpy(dt.ptr, soa.data(), dt.nbytes, cudaMemcpyHostToDevice));
+        gguf_.drop_page_cache(*ti);
+        return dt;
+    }
+
+    if (repack_moe_iq_soa) {
+        // Zero-extra-VRAM per-expert SOA repacking for 3D routed MoE tensors (IQ2_XS/IQ2_S/IQ3_XXS/IQ4_XS)!
+        // Turns unaligned 74B/82B/98B/136B blocks into coalesced 64B/128B/LDG.64/LDG.128 per-expert streams.
+        size_t n_exp = (size_t)dt.ne2;
+        size_t N     = (size_t)dt.ne1;
+        size_t nb_w  = (size_t)dt.ne0 >> 8;
+        size_t tot   = N * nb_w;
+        size_t exp_bytes = dt.nbytes / n_exp;
+        constexpr size_t BATCH_EXP = 16;
+        std::vector<uint8_t> raw_buf(std::min(BATCH_EXP, n_exp) * exp_bytes);
+        std::vector<uint8_t> soa_buf(std::min(BATCH_EXP, n_exp) * exp_bytes);
+        for (size_t e0 = 0; e0 < n_exp; e0 += BATCH_EXP) {
+            size_t cnt = std::min(BATCH_EXP, n_exp - e0);
+            size_t chunk_bytes = cnt * exp_bytes;
+            const uint8_t* src_base = nullptr;
+            if (mptr) {
+                src_base = mptr + e0 * exp_bytes;
+            } else {
+                if (!gguf_.read_tensor_slice(*ti, e0 * exp_bytes, raw_buf.data(), chunk_bytes)) {
+                    std::fprintf(stderr, "[qwen4-5090] Failed reading MoE tensor %s at e=%zu\n", name.c_str(), e0);
+                    std::abort();
+                }
+                src_base = raw_buf.data();
+            }
+            for (size_t j = 0; j < cnt; ++j) {
+                const uint8_t* sp = src_base + j * exp_bytes;
+                uint8_t*       dp = soa_buf.data() + j * exp_bytes;
+                if (dt.type == GGML_TYPE_IQ2_XS) {
+                    const block_iq2_xs* sb = reinterpret_cast<const block_iq2_xs*>(sp);
+                    uint16_t* d_qs = reinterpret_cast<uint16_t*>(dp);
+                    uint8_t*  d_sc = dp + tot * 64;
+                    uint16_t* d_d  = reinterpret_cast<uint16_t*>(d_sc + tot * 8);
+                    for (size_t i = 0; i < tot; ++i) {
+                        std::memcpy(d_qs + i * 32, sb[i].qs, 64);
+                        std::memcpy(d_sc + i * 8,  sb[i].scales, 8);
+                        d_d[i] = sb[i].d;
+                    }
+                } else if (dt.type == GGML_TYPE_IQ2_S) {
+                    const block_iq2_s* sb = reinterpret_cast<const block_iq2_s*>(sp);
+                    uint8_t*  d_idx = dp;
+                    uint8_t*  d_sgn = d_idx + tot * 32;
+                    uint8_t*  d_qh  = d_sgn + tot * 32;
+                    uint8_t*  d_sc  = d_qh  + tot * 8;
+                    uint16_t* d_d   = reinterpret_cast<uint16_t*>(d_sc + tot * 8);
+                    for (size_t i = 0; i < tot; ++i) {
+                        std::memcpy(d_idx + i * 32, sb[i].qs, 32);
+                        std::memcpy(d_sgn + i * 32, sb[i].qs + 32, 32);
+                        std::memcpy(d_qh  + i * 8,  sb[i].qh, 8);
+                        std::memcpy(d_sc  + i * 8,  sb[i].scales, 8);
+                        d_d[i] = sb[i].d;
+                    }
+                } else if (dt.type == GGML_TYPE_IQ3_XXS) {
+                    const block_iq3_xxs* sb = reinterpret_cast<const block_iq3_xxs*>(sp);
+                    uint8_t*  d_qs  = dp;
+                    uint8_t*  d_aux = d_qs + tot * 64;
+                    uint16_t* d_d   = reinterpret_cast<uint16_t*>(d_aux + tot * 32);
+                    for (size_t i = 0; i < tot; ++i) {
+                        std::memcpy(d_qs  + i * 64, sb[i].qs, 64);
+                        std::memcpy(d_aux + i * 32, sb[i].qs + 64, 32);
+                        d_d[i] = sb[i].d;
+                    }
+                } else if (dt.type == GGML_TYPE_IQ4_XS) {
+                    const block_iq4_xs* sb = reinterpret_cast<const block_iq4_xs*>(sp);
+                    uint8_t*  d_qs  = dp;
+                    uint8_t*  d_scl = d_qs + tot * 128;
+                    uint16_t* d_sch = reinterpret_cast<uint16_t*>(d_scl + tot * 4);
+                    uint16_t* d_d   = d_sch + tot;
+                    for (size_t i = 0; i < tot; ++i) {
+                        std::memcpy(d_qs  + i * 128, sb[i].qs, 128);
+                        std::memcpy(d_scl + i * 4,   sb[i].scales_l, 4);
+                        d_sch[i] = sb[i].scales_h;
+                        d_d[i]   = sb[i].d;
+                    }
+                }
+            }
+            CUDA_CHECK(cudaMemcpy((uint8_t*)dt.ptr + e0 * exp_bytes, soa_buf.data(), chunk_bytes, cudaMemcpyHostToDevice));
+        }
+        dt.is_soa = true;
+        gguf_.drop_page_cache(*ti);
+        return dt;
+    }
+
     if (mptr) {
         CUDA_CHECK(cudaMemcpy(dt.ptr, mptr, dt.nbytes, cudaMemcpyHostToDevice));
     } else {
@@ -338,6 +498,9 @@ bool Qwen4Model::load(const std::string& model_shard1_path,
         L.routed_exps.gate_exp_bytes = eg.nbytes / (size_t)cfg_.n_experts;
         L.routed_exps.up_exp_bytes   = eu.nbytes / (size_t)cfg_.n_experts;
         L.routed_exps.down_exp_bytes = ed.nbytes / (size_t)cfg_.n_experts;
+        L.routed_exps.gate_is_soa    = eg.is_soa;
+        L.routed_exps.up_is_soa      = eu.is_soa;
+        L.routed_exps.down_is_soa    = ed.is_soa;
         total_exp_bytes += eg.nbytes + eu.nbytes + ed.nbytes;
     }
 
@@ -420,14 +583,15 @@ bool Qwen4Model::load(const std::string& model_shard1_path,
     alloc_gpu(d_x_q8_,         (size_t)MAX_BATCH * (cfg_.hc_dim / 32));
     alloc_gpu(d_sh_inter_q8_,  (size_t)MAX_BATCH * (cfg_.shexp_inter / 32));
     alloc_gpu(d_moe_inter_f32_,(size_t)MAX_BATCH * cfg_.n_experts_used * cfg_.moe_inter);
+    alloc_gpu(d_moe_inter_q8_, (size_t)MAX_BATCH * cfg_.n_experts_used * (cfg_.moe_inter / 32));
     alloc_gpu(d_moe_part_,     (size_t)MAX_BATCH * cfg_.n_experts_used * cfg_.hidden_size);
     alloc_gpu(d_groups_,       (size_t)MAX_BATCH * cfg_.n_experts_used);
     alloc_gpu(d_n_groups_,     1);
     alloc_gpu(d_logits_,       (size_t)MAX_BATCH * cfg_.vocab_size);
     alloc_gpu(d_argmax_,       (size_t)MAX_BATCH);
 
-    CUDA_CHECK(cudaHostAlloc(&h_tok_ids_pin_, (size_t)MAX_BATCH * sizeof(int32_t), cudaHostAllocDefault));
-    CUDA_CHECK(cudaHostAlloc(&h_pos_pin_,     sizeof(int32_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_tok_ids_pin_, (size_t)PIN_RING * MAX_BATCH * sizeof(int32_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_pos_pin_,     (size_t)PIN_RING * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_argmax_pin_,  (size_t)MAX_BATCH * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_ple_pin_,     (size_t)MAX_BATCH * cfg_.hidden_size * sizeof(float), cudaHostAllocDefault));
 
@@ -465,6 +629,9 @@ void Qwen4Model::reset_state() {
     CUDA_CHECK(cudaMemset(d_gdn_state_, 0, (size_t)n_recr_layers_ * 32 * 128 * 128 * sizeof(float)));
     CUDA_CHECK(cudaMemset(d_gdn_conv_state_, 0, (size_t)n_recr_layers_ * 3 * 8192 * sizeof(float)));
     CUDA_CHECK(cudaMemset(d_ple_conv_state_, 0, (size_t)9 * 8192 * sizeof(float)));
+    CUDA_CHECK(cudaMemset(d_tok_history_, 0, (size_t)max_ctx_ * sizeof(int32_t)));
+    gdn_state_buf_ = 0;
+    pin_slot_ = 0;
     tok_history_host_.clear();
     if (dflash_) dflash_->reset();
 }
@@ -530,9 +697,23 @@ void Qwen4Model::emit_hc_mix(float* d_res_hc, const DeviceTensor& w_norm,
         }
     }
 
-    // Fused HC Down + SiLU + Inject + Inline-Quantizing 170-SM HC Up (DELETES all 81 hc_split_scale_silu_q8 launches!)
+    // Fused HC Down+SiLU+Inject + Fused HC Up+Pre-Gated+Q8_1 (DELETES 81 split + 81 pre_gated launches!)
     bool fast_up = (w_up.type == GGML_TYPE_Q6_K || w_up.type == GGML_TYPE_Q8_0) && (w_up.ne0 == 256);
-    if (w_down_inject.ptr && d_inject_out != nullptr && w_down_inject.type == GGML_TYPE_Q8_0 && fast_up) {
+    bool fuse_up_pre = fast_up && (cfg_.hc_count == 4) && ((cfg_.hidden_size & 31) == 0);
+    if (w_down_inject.ptr && d_inject_out != nullptr && w_down_inject.type == GGML_TYPE_Q8_0 && fuse_up_pre) {
+        q4k::hc_down_silu_inject(w_down_inject, d_x_q8_, d_lo_, d_inject_out,
+                                 M, cfg_.hc_low_rank, cfg_.hc_count, inv_hc, stream_main_);
+        q4k::hc_up_pre_gated_q8(w_up, d_lo_, d_xn_, d_cur_out, d_x_q8_,
+                                M, cfg_.hc_count, cfg_.hidden_size, stream_main_);
+        return;
+    } else if (!w_down_inject.ptr && d_inject_out == nullptr && w_down.type == GGML_TYPE_Q8_0 && fuse_up_pre) {
+        // Output HC head (256x8192 Q8_0 -> 8192x256 Q8_0, no inject)
+        q4k::hc_down_silu_inject(w_down, d_x_q8_, d_lo_, nullptr,
+                                 M, cfg_.hc_low_rank, 0, inv_hc, stream_main_);
+        q4k::hc_up_pre_gated_q8(w_up, d_lo_, d_xn_, d_cur_out, d_x_q8_,
+                                M, cfg_.hc_count, cfg_.hidden_size, stream_main_);
+        return;
+    } else if (w_down_inject.ptr && d_inject_out != nullptr && w_down_inject.type == GGML_TYPE_Q8_0 && fast_up) {
         q4k::hc_down_silu_inject(w_down_inject, d_x_q8_, d_lo_, d_inject_out,
                                  M, cfg_.hc_low_rank, cfg_.hc_count, inv_hc, stream_main_);
         q4k::hc_up_from_f32(w_up, d_lo_, d_gate_hc_, M, stream_main_);
@@ -560,11 +741,23 @@ void Qwen4Model::emit_hc_mix(float* d_res_hc, const DeviceTensor& w_norm,
 }
 
 void Qwen4Model::emit_layer_delta_net(int il, const float* d_cur, float* d_out, int M,
-                                      bool save_trace, bool parallel_dag) {
+                                      bool save_trace, bool parallel_dag, bool split_state_io) {
     const auto& L = layers_[il];
     int ridx = layer_to_recr_idx_[il];
-    float* ssm_state  = d_gdn_state_      + (size_t)ridx * 32 * 128 * 128;
-    float* conv_state = d_gdn_conv_state_ + (size_t)ridx * 3 * 8192;
+    float* s_buf0 = d_gdn_state_;
+    float* s_buf1 = d_gdn_state_snap_ ? d_gdn_state_snap_ : d_gdn_state_;
+    float* c_buf0 = d_gdn_conv_state_;
+    float* c_buf1 = d_gdn_conv_state_snap_ ? d_gdn_conv_state_snap_ : d_gdn_conv_state_;
+
+    float* src_s_base = (gdn_state_buf_ == 0) ? s_buf0 : s_buf1;
+    float* dst_s_base = split_state_io ? ((gdn_state_buf_ == 0) ? s_buf1 : s_buf0) : src_s_base;
+    float* src_c_base = (gdn_state_buf_ == 0) ? c_buf0 : c_buf1;
+    float* dst_c_base = split_state_io ? ((gdn_state_buf_ == 0) ? c_buf1 : c_buf0) : src_c_base;
+
+    const float* ssm_state_in   = src_s_base + (size_t)ridx * 32 * 128 * 128;
+    float*       ssm_state_out  = dst_s_base + (size_t)ridx * 32 * 128 * 128;
+    const float* conv_state_in  = src_c_base + (size_t)ridx * 3 * 8192;
+    float*       conv_state_out = dst_c_base + (size_t)ridx * 3 * 8192;
 
     // 2-way parallel fork: wqkv_z (12288x2048 Q5_K) || ssm_beta_alpha (64x2048 Q8_0)!
     if (parallel_dag && L.wqkv_z.ptr && L.ssm_beta_alpha.ptr) {
@@ -584,17 +777,19 @@ void Qwen4Model::emit_layer_delta_net(int il, const float* d_cur, float* d_out, 
     q4k::gdn_conv1d_prep_qk_bg(
         d_qkvz_, d_ba_, (const float*)L.ssm_conv1d.ptr,
         (const float*)L.ssm_dt.ptr, (const float*)L.ssm_a.ptr,
-        conv_state, d_gdn_q_, d_gdn_k_, d_gdn_v_, d_gdn_beta_, d_gdn_gate_,
+        conv_state_out, d_gdn_q_, d_gdn_k_, d_gdn_v_, d_gdn_beta_, d_gdn_gate_,
         tr ? (d_trace_qkv_pre_ + (size_t)ridx * MAX_BATCH * 8192) : nullptr,
         tr ? (d_trace_q_       + (size_t)ridx * MAX_BATCH * 2048) : nullptr,
         tr ? (d_trace_k_       + (size_t)ridx * MAX_BATCH * 2048) : nullptr,
         tr ? (d_trace_v_       + (size_t)ridx * MAX_BATCH * 4096) : nullptr,
         tr ? (d_trace_g_       + (size_t)ridx * MAX_BATCH * 32)   : nullptr,
         tr ? (d_trace_b_       + (size_t)ridx * MAX_BATCH * 32)   : nullptr,
-        M, cfg_.rms_eps, stream_main_);
+        M, cfg_.rms_eps, stream_main_,
+        split_state_io ? conv_state_in : nullptr);
 
     q4k::gdn_recurrent_step_v(d_gdn_q_, d_gdn_k_, d_gdn_v_, d_gdn_gate_, d_gdn_beta_,
-                              ssm_state, d_gdn_out_, M, stream_main_);
+                              ssm_state_out, d_gdn_out_, M, stream_main_,
+                              split_state_io ? ssm_state_in : nullptr);
 
     bool ssm_out_fp = (L.ssm_out.type == GGML_TYPE_F32 || L.ssm_out.type == GGML_TYPE_F16 || L.ssm_out.type == GGML_TYPE_BF16);
     q4k::gdn_norm_gated_q8(d_gdn_out_, (const float*)L.ssm_norm.ptr, d_qkvz_, 12288,
@@ -690,12 +885,14 @@ void Qwen4Model::emit_layer_full_attn(int il, const float* d_cur, float* d_out, 
             stream_main_, d_pos_start);
     }
 
+    bool wo_fp = (L.wo.type == GGML_TYPE_F32 || L.wo.type == GGML_TYPE_F16 || L.wo.type == GGML_TYPE_BF16);
     q4k::attn_gqa_gated_i8(
         d_attn_q_, k_cache, k_scale, v_cache, v_scale, d_attn_gate_,
-        sel_ptr, top_k_blocks, cfg_.indexer_kpool, d_attn_out_,
-        M, pos_start, cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim, stream_main_, d_pos_start);
+        sel_ptr, top_k_blocks, cfg_.indexer_kpool, wo_fp ? d_attn_out_ : nullptr,
+        M, pos_start, cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim, stream_main_, d_pos_start,
+        wo_fp ? nullptr : d_x_q8_);
 
-    q4k::linear_forward_auto(L.wo, d_attn_out_, d_x_q8_, d_out, M, stream_main_);
+    q4k::linear_forward(L.wo, wo_fp ? d_attn_out_ : nullptr, d_x_q8_, d_out, M, stream_main_);
 }
 
 void Qwen4Model::emit_layer_moe(int il, const float* d_cur, float* d_out, int M,
@@ -704,61 +901,89 @@ void Qwen4Model::emit_layer_moe(int il, const float* d_cur, float* d_out, int M,
     int max_g = M * cfg_.n_experts_used;
     DeviceTensor sh_g_w = L.ffn_gate_inp_shexp;
     sh_g_w.ne1 = 1;
-    bool fused_sh_q8 = (L.ffn_gate_shexp.type == GGML_TYPE_Q8_0 && L.ffn_up_shexp.type == GGML_TYPE_Q8_0);
+    bool fused_sh_q8 = (L.ffn_gate_shexp.type == GGML_TYPE_Q8_0 &&
+                        L.ffn_up_shexp.type   == GGML_TYPE_Q8_0 &&
+                        L.ffn_down_shexp.type == GGML_TYPE_Q8_0 &&
+                        cfg_.shexp_inter == 512);
 
     auto emit_shexp_on = [&](cudaStream_t st) {
         if (fused_sh_q8) {
-            q4k::shexp_gate_up_silu_q8_q8_0(L.ffn_gate_shexp, L.ffn_up_shexp, d_x_q8_, d_sh_inter_q8_, M, st);
+            // 256-CTA 170-SM Shared Expert Pair (~5 us total vs 14.5-22.7 us -> 100% hidden behind Routed MoE!)
+            q4k::shexp_gate_up_silu_f32_q8_0(L.ffn_gate_shexp, L.ffn_up_shexp, d_x_q8_, d_sh_gate_, M, st);
+            q4k::shexp_down_from_f32_q8_0(L.ffn_down_shexp, d_sh_gate_, d_sh_out_, M, st);
         } else {
             q4k::linear_forward(L.ffn_gate_shexp, d_cur, d_x_q8_, d_sh_gate_, M, st);
             q4k::linear_forward(L.ffn_up_shexp,   d_cur, d_x_q8_, d_sh_up_,   M, st);
             q4k::silu_mul_q8(d_sh_gate_, d_sh_up_, d_sh_inter_q8_, M * cfg_.shexp_inter, st);
+            q4k::linear_forward(L.ffn_down_shexp, nullptr, d_sh_inter_q8_, d_sh_out_, M, st);
         }
-        q4k::linear_forward(L.ffn_down_shexp, nullptr, d_sh_inter_q8_, d_sh_out_, M, st);
     };
 
-    // 3-way parallel fork (100% hides Shared Expert + Scalar Gate behind Routed MoE!):
-    //   stream_main_: router -> fused router_topk_build_groups -> 512-CTA MoE GateUp -> 512-CTA MoE Down
-    //   stream_aux1_: fused shexp_gate_up_silu_q8 -> shexp_down
-    //   stream_aux2_: shexp_scalar_gate
+    // 2-way parallel fork (shexp_scalar fused into CTA 256 of router -> DELETES 40 smalln launches + 40 stream_aux2_ joins!):
+    //   stream_main_: 257-CTA LDG.256 router (+shexp_scalar!) -> 512-CTA SOA MoE GateUp -> quant -> 512-CTA SOA MoE Down
+    //   stream_aux1_: 256-CTA SOA shexp_gate_up -> shexp_down
+    bool fuse_sh_sc = (L.ffn_gate_inp.type == GGML_TYPE_F32 && sh_g_w.type == GGML_TYPE_F32 &&
+                       cfg_.n_experts == 256 && cfg_.hidden_size == 2048 && M <= 8);
     if (parallel_dag) {
         CUDA_CHECK(cudaEventRecord(ev_fork1_, stream_main_));
         CUDA_CHECK(cudaStreamWaitEvent(stream_aux1_, ev_fork1_, 0));
-        CUDA_CHECK(cudaStreamWaitEvent(stream_aux2_, ev_fork1_, 0));
+        if (!fuse_sh_sc) CUDA_CHECK(cudaStreamWaitEvent(stream_aux2_, ev_fork1_, 0));
 
         // Branch B: Shared Expert
         emit_shexp_on(stream_aux1_);
         CUDA_CHECK(cudaEventRecord(ev_join1_, stream_aux1_));
 
-        // Branch C: Shared Expert scalar gate
-        q4k::linear_forward(sh_g_w, d_cur, nullptr, d_sh_scalar_, M, stream_aux2_);
-        CUDA_CHECK(cudaEventRecord(ev_join2_, stream_aux2_));
+        // Branch C: Shared Expert scalar gate (only if not fused into router!)
+        if (!fuse_sh_sc) {
+            q4k::linear_forward(sh_g_w, d_cur, nullptr, d_sh_scalar_, M, stream_aux2_);
+            CUDA_CHECK(cudaEventRecord(ev_join2_, stream_aux2_));
+        }
 
-        // Branch A: Routed MoE (100% Pure-VRAM contiguous!)
-        q4k::linear_forward(L.ffn_gate_inp, d_cur, nullptr, d_router_log_, M, stream_main_);
-        q4k::moe_router_topk_and_build_groups(d_router_log_, L.routed_exps, d_groups_, d_n_groups_,
-                                              M, cfg_.n_experts, cfg_.n_experts_used, stream_main_);
+        // Branch A: Routed MoE (100% Pure-VRAM contiguous + Fused 257-CTA LDG.256 Router+TopK+GroupBuild+shexp_scalar!)
+        if (L.ffn_gate_inp.type == GGML_TYPE_F32 && cfg_.n_experts == 256 && cfg_.hidden_size == 2048 && M <= 8) {
+            q4k::moe_router_f32_topk_build_groups(L.ffn_gate_inp, d_cur, d_router_log_, L.routed_exps,
+                                                  d_groups_, d_n_groups_, M, cfg_.n_experts, cfg_.n_experts_used, stream_main_,
+                                                  fuse_sh_sc ? (const float*)sh_g_w.ptr : nullptr,
+                                                  fuse_sh_sc ? d_sh_scalar_ : nullptr);
+        } else {
+            q4k::linear_forward(L.ffn_gate_inp, d_cur, nullptr, d_router_log_, M, stream_main_);
+            q4k::moe_router_topk_and_build_groups(d_router_log_, L.routed_exps, d_groups_, d_n_groups_,
+                                                  M, cfg_.n_experts, cfg_.n_experts_used, stream_main_);
+        }
+        bool gu_soa = L.routed_exps.gate_is_soa && L.routed_exps.up_is_soa;
         q4k::moe_gate_up_silu_f32(d_groups_, max_g, d_n_groups_, d_x_q8_, d_moe_inter_f32_,
                                   cfg_.hidden_size, cfg_.moe_inter, stream_main_,
-                                  L.routed_exps.gate_type, L.routed_exps.up_type);
-        q4k::moe_down_part_from_f32(d_groups_, max_g, d_n_groups_, d_moe_inter_f32_, d_moe_part_,
-                                    cfg_.moe_inter, cfg_.hidden_size, cfg_.n_experts_used, stream_main_,
-                                    L.routed_exps.down_type);
+                                  L.routed_exps.gate_type, L.routed_exps.up_type, gu_soa);
+        q4k::quantize_moe_inter_f32_to_q8_1(d_groups_, max_g, d_n_groups_, d_moe_inter_f32_, d_moe_inter_q8_,
+                                            max_g, cfg_.moe_inter, stream_main_);
+        q4k::moe_down_part_from_q8(d_groups_, max_g, d_n_groups_, d_moe_inter_q8_, d_moe_part_,
+                                   cfg_.moe_inter, cfg_.hidden_size, cfg_.n_experts_used, stream_main_,
+                                   L.routed_exps.down_type, L.routed_exps.down_is_soa);
 
         CUDA_CHECK(cudaStreamWaitEvent(stream_main_, ev_join1_, 0));
-        CUDA_CHECK(cudaStreamWaitEvent(stream_main_, ev_join2_, 0));
+        if (!fuse_sh_sc) CUDA_CHECK(cudaStreamWaitEvent(stream_main_, ev_join2_, 0));
     } else {
-        q4k::linear_forward(L.ffn_gate_inp, d_cur, nullptr, d_router_log_, M, stream_main_);
-        q4k::moe_router_topk_and_build_groups(d_router_log_, L.routed_exps, d_groups_, d_n_groups_,
-                                              M, cfg_.n_experts, cfg_.n_experts_used, stream_main_);
+        if (L.ffn_gate_inp.type == GGML_TYPE_F32 && cfg_.n_experts == 256 && cfg_.hidden_size == 2048 && M <= 8) {
+            q4k::moe_router_f32_topk_build_groups(L.ffn_gate_inp, d_cur, d_router_log_, L.routed_exps,
+                                                  d_groups_, d_n_groups_, M, cfg_.n_experts, cfg_.n_experts_used, stream_main_,
+                                                  fuse_sh_sc ? (const float*)sh_g_w.ptr : nullptr,
+                                                  fuse_sh_sc ? d_sh_scalar_ : nullptr);
+        } else {
+            q4k::linear_forward(L.ffn_gate_inp, d_cur, nullptr, d_router_log_, M, stream_main_);
+            q4k::moe_router_topk_and_build_groups(d_router_log_, L.routed_exps, d_groups_, d_n_groups_,
+                                                  M, cfg_.n_experts, cfg_.n_experts_used, stream_main_);
+        }
         emit_shexp_on(stream_main_);
-        q4k::linear_forward(sh_g_w, d_cur, nullptr, d_sh_scalar_, M, stream_main_);
+        if (!fuse_sh_sc) q4k::linear_forward(sh_g_w, d_cur, nullptr, d_sh_scalar_, M, stream_main_);
+        bool gu_soa = L.routed_exps.gate_is_soa && L.routed_exps.up_is_soa;
         q4k::moe_gate_up_silu_f32(d_groups_, max_g, d_n_groups_, d_x_q8_, d_moe_inter_f32_,
                                   cfg_.hidden_size, cfg_.moe_inter, stream_main_,
-                                  L.routed_exps.gate_type, L.routed_exps.up_type);
-        q4k::moe_down_part_from_f32(d_groups_, max_g, d_n_groups_, d_moe_inter_f32_, d_moe_part_,
-                                    cfg_.moe_inter, cfg_.hidden_size, cfg_.n_experts_used, stream_main_,
-                                    L.routed_exps.down_type);
+                                  L.routed_exps.gate_type, L.routed_exps.up_type, gu_soa);
+        q4k::quantize_moe_inter_f32_to_q8_1(d_groups_, max_g, d_n_groups_, d_moe_inter_f32_, d_moe_inter_q8_,
+                                            max_g, cfg_.moe_inter, stream_main_);
+        q4k::moe_down_part_from_q8(d_groups_, max_g, d_n_groups_, d_moe_inter_q8_, d_moe_part_,
+                                   cfg_.moe_inter, cfg_.hidden_size, cfg_.n_experts_used, stream_main_,
+                                   L.routed_exps.down_type, L.routed_exps.down_is_soa);
     }
 
     // Fused Epilogue: combine MoE + Shared Expert + Next Layer HC Post-Combine + RMSNorm + Q8_1!
@@ -778,14 +1003,10 @@ void Qwen4Model::emit_full_trunk_body(int M, int pos_start, const int32_t* d_pos
                                       bool only_last_logits, bool save_replay_trace,
                                       bool need_logits, bool run_argmax, bool snapshot_first,
                                       bool capture_dflash, bool parallel_dag) {
-    // 0. Optional pre-verify recurrent state snapshot INSIDE the CUDA Graph (only for speculative M > 1!)
-    if (snapshot_first && d_gdn_state_snap_) {
-        CUDA_CHECK(cudaMemcpyAsync(d_gdn_state_snap_, d_gdn_state_,
-                                   (size_t)n_recr_layers_ * 32 * 128 * 128 * sizeof(float),
-                                   cudaMemcpyDeviceToDevice, stream_main_));
-        CUDA_CHECK(cudaMemcpyAsync(d_gdn_conv_state_snap_, d_gdn_conv_state_,
-                                   (size_t)n_recr_layers_ * 3 * 8192 * sizeof(float),
-                                   cudaMemcpyDeviceToDevice, stream_main_));
+    // 0. Zero-Copy Double-Buffered GDN State: GDN reads buf[gdn_state_buf_] & writes buf[gdn_state_buf_^1]!
+    // Eliminates the 62.9 MB (125.8 MB R+W) d_gdn_state_ snapshot memcpy completely! Only copy tiny 294 KB PLE conv state!
+    bool split_gdn_io = (snapshot_first && d_gdn_state_snap_ != nullptr);
+    if (snapshot_first && d_ple_conv_state_snap_) {
         CUDA_CHECK(cudaMemcpyAsync(d_ple_conv_state_snap_, d_ple_conv_state_,
                                    (size_t)9 * 8192 * sizeof(float),
                                    cudaMemcpyDeviceToDevice, stream_main_));
@@ -877,7 +1098,7 @@ void Qwen4Model::emit_full_trunk_body(int M, int pos_start, const int32_t* d_pos
 
         double ta0 = profile_active_ ? now_ms() : 0.0;
         if (L.is_recurrent) {
-            emit_layer_delta_net(il, d_cur_, d_block_out_, M, save_replay_trace, parallel_dag);
+            emit_layer_delta_net(il, d_cur_, d_block_out_, M, save_replay_trace, parallel_dag, split_gdn_io);
         } else {
             emit_layer_full_attn(il, d_cur_, d_block_out_, M, pos_start, d_pos_ptr, parallel_dag);
         }
@@ -918,11 +1139,17 @@ void Qwen4Model::emit_full_trunk_body(int M, int pos_start, const int32_t* d_pos
         DeviceTensor empty_t;
         emit_hc_mix(hc_in, hc_head_norm_, empty_t, hc_head_down_, empty_t, hc_head_up_,
                     d_cur_, nullptr, M_out);
-        q4k::linear_forward(output_w_, d_cur_, d_x_q8_, d_logits_, M_out, stream_main_);
-        if (run_argmax) {
-            q4k::argmax_f32(d_logits_, d_argmax_, M_out, cfg_.vocab_size, stream_main_);
+        if (run_argmax && output_w_.is_soa && output_w_.type == GGML_TYPE_Q6_K && M_out <= 8) {
+            q4k::lmhead_q6k_soa_argmax(output_w_, d_x_q8_, d_argmax_, M_out, stream_main_);
             CUDA_CHECK(cudaMemcpyAsync(h_argmax_pin_, d_argmax_, (size_t)M_out * sizeof(int32_t),
                                        cudaMemcpyDeviceToHost, stream_main_));
+        } else {
+            q4k::linear_forward(output_w_, d_cur_, d_x_q8_, d_logits_, M_out, stream_main_);
+            if (run_argmax) {
+                q4k::argmax_f32(d_logits_, d_argmax_, M_out, cfg_.vocab_size, stream_main_);
+                CUDA_CHECK(cudaMemcpyAsync(h_argmax_pin_, d_argmax_, (size_t)M_out * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, stream_main_));
+            }
         }
         if (profile_active_) {
             CUDA_CHECK(cudaStreamSynchronize(stream_main_));
@@ -946,18 +1173,22 @@ void Qwen4Model::forward_trunk(const std::vector<int32_t>& tokens,
     }
     if (profile_active_) prof_.n_calls++;
 
-    // Upload tiny 4..32-byte token IDs (skipped when DFlash2 GPU selector already wrote d_tok_ids_!)
+    // Upload tiny 4..32-byte token IDs & pos via pinned ring slot (never races with queued prefill chunks!)
+    int slot = pin_slot_;
+    pin_slot_ = (pin_slot_ + 1) & (PIN_RING - 1);
     if (!tokens_already_on_gpu) {
-        std::memcpy(h_tok_ids_pin_, tokens.data(), (size_t)M * sizeof(int32_t));
-        CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, h_tok_ids_pin_, (size_t)M * sizeof(int32_t),
+        int32_t* h_tok_slot = h_tok_ids_pin_ + (size_t)slot * MAX_BATCH;
+        std::memcpy(h_tok_slot, tokens.data(), (size_t)M * sizeof(int32_t));
+        CUDA_CHECK(cudaMemcpyAsync(d_tok_ids_, h_tok_slot, (size_t)M * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream_main_));
     }
-    *h_pos_pin_ = pos_start;
-    CUDA_CHECK(cudaMemcpyAsync(d_pos_dev_, h_pos_pin_, sizeof(int32_t),
+    h_pos_pin_[slot] = pos_start;
+    CUDA_CHECK(cudaMemcpyAsync(d_pos_dev_, h_pos_pin_ + slot, sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream_main_));
 
     // Host fallback for Engram ONLY if VRAM was too small to hold the 10.73 GiB Engram table
     if (cfg_.has_engram && !cfg_.engram_in_vram) {
+        CUDA_CHECK(cudaStreamSynchronize(stream_main_));
         compute_ple_embeddings_host(tokens, pos_start, h_ple_pin_);
         CUDA_CHECK(cudaMemcpyAsync(d_ple_embd_, h_ple_pin_, (size_t)M * cfg_.hidden_size * sizeof(float),
                                    cudaMemcpyHostToDevice, stream_main_));
@@ -974,7 +1205,8 @@ void Qwen4Model::forward_trunk(const std::vector<int32_t>& tokens,
                       | ((run_argmax        ? 1u : 0u) << 7)
                       | ((snapshot_first    ? 1u : 0u) << 8)
                       | ((capture_dflash    ? 1u : 0u) << 9)
-                      | ((cfg_.has_engram   ? 1u : 0u) << 10);
+                      | ((cfg_.has_engram   ? 1u : 0u) << 10)
+                      | ((uint32_t)(gdn_state_buf_ & 1) << 11);
         auto it = trunk_graphs_.find(gkey);
         if (it == trunk_graphs_.end()) {
             cudaGraph_t g = nullptr;
@@ -999,45 +1231,51 @@ void Qwen4Model::forward_trunk(const std::vector<int32_t>& tokens,
     }
 }
 
-void Qwen4Model::restore_and_replay_recurrent_states(int n_accept) {
+void Qwen4Model::restore_and_replay_recurrent_states(int n_accept, int src_buf, cudaStream_t stream) {
     if (n_accept <= 0 || !d_gdn_state_snap_) return;
+    cudaStream_t st = stream ? stream : stream_main_;
+    const float* s_src = (src_buf == 0) ? d_gdn_state_      : d_gdn_state_snap_;
+    float*       s_dst = (src_buf == 0) ? d_gdn_state_snap_ : d_gdn_state_;
+    const float* c_src = (src_buf == 0) ? d_gdn_conv_state_      : d_gdn_conv_state_snap_;
+    float*       c_dst = (src_buf == 0) ? d_gdn_conv_state_snap_ : d_gdn_conv_state_;
 
-    auto emit_replay = [&]() {
-        // 1. ALL 30 Gated DeltaNet layers restored + replayed in 2 fused multi-layer launches (3x less GDDR7 traffic!)
+    auto emit_replay = [&](cudaStream_t s) {
+        // 1. ALL 30 Gated DeltaNet layers restored + replayed in 2 fused multi-layer launches (src_buf -> src_buf^1!)
         q4k::gdn_restore_replay_all_layers(
-            d_gdn_state_snap_, d_gdn_state_,
-            d_gdn_conv_state_snap_, d_gdn_conv_state_,
+            s_src, s_dst,
+            c_src, c_dst,
             d_trace_qkv_pre_, d_trace_q_, d_trace_k_, d_trace_v_, d_trace_g_, d_trace_b_,
-            n_recr_layers_, MAX_BATCH, n_accept, stream_main_);
+            n_recr_layers_, MAX_BATCH, n_accept, s);
 
-        // 2. Layer-1 PLE dilated conv restore + replay (300 KB)
+        // 2. Layer-1 PLE dilated conv restore + replay (294 KB)
         if (cfg_.has_engram && cfg_.ple_layer >= 0 && layers_[cfg_.ple_layer].is_ple) {
             CUDA_CHECK(cudaMemcpyAsync(d_ple_conv_state_, d_ple_conv_state_snap_,
                                        (size_t)9 * 8192 * sizeof(float),
-                                       cudaMemcpyDeviceToDevice, stream_main_));
+                                       cudaMemcpyDeviceToDevice, s));
             q4k::ple_dilated_conv_silu_add(
                 d_trace_ple_normed_, d_ple_gated_,
                 (const half*)layers_[cfg_.ple_layer].ple_conv1d.ptr,
                 d_ple_conv_state_, d_xn_,
-                n_accept, cfg_.hc_dim, cfg_.ple_conv_k, cfg_.ple_ngram_size, stream_main_);
+                n_accept, cfg_.hc_dim, cfg_.ple_conv_k, cfg_.ple_ngram_size, s);
         }
     };
 
     if (!profile_active_) {
-        auto it = replay_graphs_.find(n_accept);
+        int rkey = (n_accept << 1) | (src_buf & 1);
+        auto it = replay_graphs_.find(rkey);
         if (it == replay_graphs_.end()) {
             cudaGraph_t g = nullptr;
             cudaGraphExec_t exec = nullptr;
-            CUDA_CHECK(cudaStreamBeginCapture(stream_main_, cudaStreamCaptureModeThreadLocal));
-            emit_replay();
-            CUDA_CHECK(cudaStreamEndCapture(stream_main_, &g));
+            CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            emit_replay(st);
+            CUDA_CHECK(cudaStreamEndCapture(st, &g));
             CUDA_CHECK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
             CUDA_CHECK(cudaGraphDestroy(g));
-            it = replay_graphs_.emplace(n_accept, exec).first;
+            it = replay_graphs_.emplace(rkey, exec).first;
         }
-        CUDA_CHECK(cudaGraphLaunch(it->second, stream_main_));
+        CUDA_CHECK(cudaGraphLaunch(it->second, st));
     } else {
-        emit_replay();
+        emit_replay(st);
     }
 }
 
@@ -1121,6 +1359,7 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
     std::vector<int32_t> drafted;
     std::vector<int32_t> verify_toks;
     verify_toks.reserve(MAX_BATCH);
+    bool replay_in_flight = false;
 
     while ((int)generated.size() < opts.max_tokens && pos + draft_k + 2 < max_ctx_) {
         if (!do_dflash) {
@@ -1145,7 +1384,7 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
             }
             if (!emit_tok(next_tok)) break;
         } else {
-            // --- 100% GPU DFLASH2 SPECULATIVE DECODE (2 TINY SYNCS, 4 GRAPHS, 0 CPU COMPUTE!) ---
+            // --- 100% GPU DFLASH2 SPECULATIVE DECODE (OVERLAPPED REPLAY + 0 CPU COMPUTE!) ---
             double td0 = profile_active_ ? now_ms() : 0.0;
             dflash_->propose(next_tok, pos, draft_k, opts.dflash_min_conf,
                              output_w_, tok_embd_w_, d_logits_,
@@ -1158,6 +1397,12 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
             verify_toks.push_back(next_tok);
             for (int32_t dt : drafted) verify_toks.push_back(dt);
             int M_v = (int)verify_toks.size();
+
+            // Wait for any overlapped replay on stream_aux2_ (already completed during propose!)
+            if (replay_in_flight) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream_main_, ev_fork2_, 0));
+                replay_in_flight = false;
+            }
 
             // Verify ALL (cur_k + 1) tokens in ONE concurrent-DAG CUDA Graph (snapshot + 40L + LMHead + argmax)!
             // Tokens are ALREADY in GPU d_tok_ids_ (zero H2D token copy)!
@@ -1192,10 +1437,20 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
             int committed = n_accept + 1;
             if (!stopped) {
                 double tr0 = profile_active_ ? now_ms() : 0.0;
+                int prev_buf = gdn_state_buf_;
+                // Both branches land the clean post-commit state in prev_buf ^ 1 (0-copy ping-pong!)
                 if (committed < M_v) {
-                    restore_and_replay_recurrent_states(committed);
+                    // Overlap trunk state replay (prev_buf -> prev_buf^1) on stream_aux2_ with DFlash2 inject+propose!
+                    if (!profile_active_) {
+                        restore_and_replay_recurrent_states(committed, prev_buf, stream_aux2_);
+                        CUDA_CHECK(cudaEventRecord(ev_fork2_, stream_aux2_));
+                        replay_in_flight = true;
+                    } else {
+                        restore_and_replay_recurrent_states(committed, prev_buf, stream_main_);
+                    }
                     if (!cfg_.engram_in_vram) tok_history_host_.resize(pos + committed);
                 }
+                gdn_state_buf_ = prev_buf ^ 1;
                 if (profile_active_) {
                     CUDA_CHECK(cudaStreamSynchronize(stream_main_));
                     prof_.replay_ms += (now_ms() - tr0);
@@ -1212,6 +1467,10 @@ std::vector<int32_t> Qwen4Model::generate(const std::vector<int32_t>& prompt_tok
             pos += committed;
             next_tok = bonus_tok;
         }
+    }
+    if (replay_in_flight) {
+        CUDA_CHECK(cudaStreamSynchronize(stream_aux2_));
+        replay_in_flight = false;
     }
 
     CUDA_CHECK(cudaStreamSynchronize(stream_main_));

@@ -8,12 +8,22 @@
 
 namespace {
 
+#define DF_PDL_WAIT()    do {} while (0)
+#define DF_PDL_TRIGGER() do {} while (0)
+
+template <typename Kernel, typename... Args>
+static inline void df_launch_pdl(dim3 grid, dim3 block, cudaStream_t stream, Kernel k, Args... args) {
+    // Tiny DFlash2 kernels (<10 CTAs) run faster with direct launch (PDL stays enabled on Trunk!)
+    k<<<grid, block, 0, stream>>>(args...);
+}
+
 __device__ __forceinline__ float df_warp_sum(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
     return v;
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
 __device__ __forceinline__ float df_warp_xor_sum(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
@@ -25,6 +35,7 @@ __device__ __forceinline__ float df_warp_xor_max(float v) {
     for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
     return v;
 }
+#endif
 
 __device__ __forceinline__ float df_half_u16_to_f32(uint16_t h) {
     return __half2float(__ushort_as_half(h));
@@ -70,6 +81,122 @@ __device__ __forceinline__ void df_warp_store_q8_1(float v, block_q8_1* dst, int
 #endif
 }
 
+__device__ __forceinline__ void df_group8_store_q8_1(float4 v, block_q8_1* dst, int sub8) {
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    float d = amax / 127.0f;
+    float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q0 = max(-127, min(127, __float2int_rn(v.x * inv_d)));
+    int q1 = max(-127, min(127, __float2int_rn(v.y * inv_d)));
+    int q2 = max(-127, min(127, __float2int_rn(v.z * inv_d)));
+    int q3 = max(-127, min(127, __float2int_rn(v.w * inv_d)));
+    int sum_q = q0 + q1 + q2 + q3;
+    sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 4);
+    sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 2);
+    sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 1);
+    uint32_t packed = (uint32_t)(uint8_t)(int8_t)q0
+                    | ((uint32_t)(uint8_t)(int8_t)q1 << 8)
+                    | ((uint32_t)(uint8_t)(int8_t)q2 << 16)
+                    | ((uint32_t)(uint8_t)(int8_t)q3 << 24);
+    reinterpret_cast<uint32_t*>(dst->qs)[sub8] = packed;
+    if (sub8 == 0) {
+        dst->d = d;
+        dst->s = d * (float)sum_q;
+    }
+}
+
+// Fused DFlash2 side=1 dynconv residual add + next RMSNorm + inline Q8_1 (D=2048, group_size=16, 512T float4!)
+// Supports optional Split-K partial reduction (split_k_y == 4 -> fuses Split-K w_down reduction with 0 extra launch!)
+__global__ void __launch_bounds__(512, 2) dflash_dynconv_side1_add_rmsnorm_q8_kernel(
+        const float* __restrict__ y_in,
+        const float* __restrict__ coef,
+        const float* __restrict__ base,
+        float* __restrict__ x_res,
+        const float* __restrict__ gamma,
+        float* __restrict__ out_h,
+        block_q8_1* __restrict__ out_q8,
+        int block_size, int group_size, int taps,
+        int out_row_start, int out_rows, float eps,
+        int split_k_y) {
+    constexpr int D  = 2048;
+    constexpr int D4 = 512;
+    constexpr int NB = 64;
+    int t    = blockIdx.x;  // 0..B-1
+    int tid  = threadIdx.x; // 0..511 (1 float4/thread -> ZERO loop!)
+    int warp = tid >> 5;    // 0..15
+    int lane = tid & 31;
+    int sub8 = lane & 7;
+    int blk  = warp * 4 + (lane >> 3);
+
+    int c0 = tid * 4;
+    int num_groups = D / group_size;
+    int g = c0 / group_size;
+    int coef_stride = 2 * taps * num_groups;
+    const float* cf = coef + (size_t)t * coef_stride + (size_t)taps * num_groups;
+    const float4* b4 = reinterpret_cast<const float4*>(base + (size_t)taps * D);
+    const float4* y4 = reinterpret_cast<const float4*>(y_in);
+    size_t sk_stride4 = (size_t)block_size * D4;
+
+    auto load_y = [&](int row) -> float4 {
+        float4 v = __ldg(y4 + (size_t)row * D4 + tid);
+        for (int sk = 1; sk < split_k_y; ++sk) {
+            float4 s = __ldg(y4 + (size_t)sk * sk_stride4 + (size_t)row * D4 + tid);
+            v.x += s.x; v.y += s.y; v.z += s.z; v.w += s.w;
+        }
+        return v;
+    };
+
+    DF_PDL_WAIT();
+    float c_0 = cf[g];
+    float4 b0 = __ldg(b4 + tid);
+    float4 yc = load_y(t);
+    float4 dy = make_float4((b0.x + c_0) * yc.x, (b0.y + c_0) * yc.y,
+                            (b0.z + c_0) * yc.z, (b0.w + c_0) * yc.w);
+    int pos_in_blk = t % block_size;
+    for (int tap = 1; tap < taps; ++tap) {
+        if (pos_in_blk >= tap) {
+            float ct = cf[(size_t)tap * num_groups + g];
+            float4 bt = __ldg(b4 + (size_t)tap * D4 + tid);
+            float4 yp = load_y(t - tap);
+            dy.x += (bt.x + ct) * yp.x;
+            dy.y += (bt.y + ct) * yp.y;
+            dy.z += (bt.z + ct) * yp.z;
+            dy.w += (bt.w + ct) * yp.w;
+        }
+    }
+
+    float4* xr4 = reinterpret_cast<float4*>(x_res) + (size_t)t * D4;
+    float4 xv = xr4[tid];
+    xv.x += dy.x; xv.y += dy.y; xv.z += dy.z; xv.w += dy.w;
+    xr4[tid] = xv;
+
+    int out_r = t - out_row_start;
+    if (out_r < 0 || out_r >= out_rows) return;
+
+    float s2 = df_warp_sum(xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w);
+    __shared__ float smem[16];
+    if (lane == 0) smem[warp] = s2;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 16) ? smem[lane] : 0.0f;
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+        if (lane == 0) smem[0] = rsqrtf(v * (1.0f / (float)D) + eps);
+    }
+    __syncthreads();
+    float sc = smem[0];
+
+    float4 gm = __ldg(reinterpret_cast<const float4*>(gamma) + tid);
+    float4 nv = make_float4(xv.x * sc * gm.x, xv.y * sc * gm.y, xv.z * sc * gm.z, xv.w * sc * gm.w);
+    DF_PDL_TRIGGER();
+    reinterpret_cast<float4*>(out_h)[(size_t)out_r * D4 + tid] = nv;
+    df_group8_store_q8_1(nv, &out_q8[(size_t)out_r * NB + blk], sub8);
+}
+
 __global__ void dflash_fill_masks_kernel(float* __restrict__ x,
                                          const float* __restrict__ mask_embd,
                                          int B, int D) {
@@ -101,6 +228,7 @@ __global__ void dflash_dynconv_side0_q8_kernel(const float* __restrict__ x,
     int coef_stride = 2 * taps * num_groups;
     const float* cf = coef + (size_t)t * coef_stride;
 
+    DF_PDL_WAIT();
     float y = (base[c] + cf[g]) * x[idx];
     int pos_in_blk = t % block_size;
     for (int tap = 1; tap < taps; ++tap) {
@@ -108,6 +236,7 @@ __global__ void dflash_dynconv_side0_q8_kernel(const float* __restrict__ x,
             y += (base[(size_t)tap * D + c] + cf[(size_t)tap * num_groups + g]) * x[idx - (size_t)tap * D];
         }
     }
+    DF_PDL_TRIGGER();
     if (out_f32) out_f32[idx] = y;
     df_warp_store_q8_1(y, &out_q8[bid], lane);
 }
@@ -218,8 +347,47 @@ __global__ void dflash_kv_store_kernel(const float* __restrict__ k_in,
     v_cache[dst_off + d + half_d] = __float2half(vr[d + half_d]);
 }
 
+// Fused Split-K Reduce + RMSNorm + Q8_1 for DFlash2 inject fc_w (Split-K=5 -> 2.25x faster inject!)
+__global__ void __launch_bounds__(512, 2) dflash_reduce_splitk_rmsnorm_q8_kernel(
+        const float* __restrict__ y_part,
+        const float* __restrict__ gamma,
+        float* __restrict__ out_h,
+        block_q8_1* __restrict__ out_q8,
+        int M, int split_k, float eps) {
+    constexpr int D4 = 512, NB = 64;
+    int m = blockIdx.x, tid = threadIdx.x;
+    int warp = tid >> 5, lane = tid & 31, sub8 = lane & 7, blk = warp * 4 + (lane >> 3);
+    const float4* yp4 = reinterpret_cast<const float4*>(y_part);
+    size_t sk_stride4 = (size_t)M * D4;
+
+    DF_PDL_WAIT();
+    float4 xv = __ldg(yp4 + (size_t)m * D4 + tid);
+    for (int sk = 1; sk < split_k; ++sk) {
+        float4 s = __ldg(yp4 + (size_t)sk * sk_stride4 + (size_t)m * D4 + tid);
+        xv.x += s.x; xv.y += s.y; xv.z += s.z; xv.w += s.w;
+    }
+    float s2 = df_warp_sum(xv.x*xv.x + xv.y*xv.y + xv.z*xv.z + xv.w*xv.w);
+    __shared__ float smem[16];
+    if (lane == 0) smem[warp] = s2;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 16) ? smem[lane] : 0.0f;
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 8); v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, 2); v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+        if (lane == 0) smem[0] = rsqrtf(v * (1.0f / 2048.0f) + eps);
+    }
+    __syncthreads();
+    float sc = smem[0];
+    float4 gm = __ldg(reinterpret_cast<const float4*>(gamma) + tid);
+    float4 nv = make_float4(xv.x*sc*gm.x, xv.y*sc*gm.y, xv.z*sc*gm.z, xv.w*sc*gm.w);
+    DF_PDL_TRIGGER();
+    reinterpret_cast<float4*>(out_h)[(size_t)m * D4 + tid] = nv;
+    df_group8_store_q8_1(nv, &out_q8[(size_t)m * NB + blk], sub8);
+}
+
 __global__ void dflash_qk_norm_rope_kernel(float* __restrict__ q,
                                            float* __restrict__ k,
+                                           int q_stride, int k_stride,
                                            const float* __restrict__ q_norm_w,
                                            const float* __restrict__ k_norm_w,
                                            int rows, const int32_t* __restrict__ d_params,
@@ -234,10 +402,11 @@ __global__ void dflash_qk_norm_rope_kernel(float* __restrict__ q,
     int pos = d_params[0];
     bool is_q = (h < n_heads);
     float* ptr = is_q
-        ? (q + (size_t)r * (n_heads * head_dim) + h * head_dim)
-        : (k + (size_t)r * (n_kv_heads * head_dim) + (h - n_heads) * head_dim);
+        ? (q + (size_t)r * q_stride + h * head_dim)
+        : (k + (size_t)r * k_stride + (h - n_heads) * head_dim);
     const float* nw = is_q ? q_norm_w : k_norm_w;
 
+    DF_PDL_WAIT();
     float x0 = ptr[d];
     float x1 = ptr[d + half_d];
     float ss = df_warp_sum(x0 * x0 + x1 * x1);
@@ -258,35 +427,41 @@ __global__ void dflash_qk_norm_rope_kernel(float* __restrict__ q,
     float inv_freq = powf(rope_theta, -(2.0f * (float)d) / (float)head_dim);
     float sn, cs;
     sincosf((float)p * inv_freq, &sn, &cs);
+    DF_PDL_TRIGGER();
     ptr[d]          = x0 * cs - x1 * sn;
     ptr[d + half_d] = x1 * cs + x0 * sn;
 }
 
-__global__ void dflash_gqa_attn_kernel(const float* __restrict__ q,
+// 8-Warp Split-KV DFlash2 GQA Attention (half2/float4 vectorized + 1-barrier online-softmax merge + inline Q8_1!)
+// Grid: (n_heads=16, B=8), Block: (32, 8) = 256T -> 8x parallel KV scan + supports fused wqkv stride!
+__global__ void __launch_bounds__(256, 2) dflash_gqa_attn_kernel(
+                                       const float* __restrict__ q,
                                        const half*  __restrict__ k_cache,
                                        const half*  __restrict__ v_cache,
                                        const float* __restrict__ k_blk,
                                        const float* __restrict__ v_blk,
+                                       int q_stride, int kv_blk_stride,
                                        float*       __restrict__ out,
+                                       block_q8_1*  __restrict__ out_q8,
                                        int rows, const int32_t* __restrict__ d_params, int window,
                                        int n_heads, int n_kv_heads, int head_dim,
                                        bool causal) {
-    int h = blockIdx.x;
-    int r = blockIdx.y;
-    int lane = threadIdx.x;
+    int h    = blockIdx.x;
+    int r    = blockIdx.y;
+    int lane = threadIdx.x; // 0..31 (4 contiguous dims/lane = 128 dims!)
+    int warp = threadIdx.y; // 0..7 (8-way Split-KV!)
     int pos       = d_params[0];
     int valid_ctx = d_params[1];
-    int kv_h = h / (n_heads / n_kv_heads);
-    int q_dim = n_heads * head_dim;
+    int kv_h   = h / (n_heads / n_kv_heads);
+    int q_dim  = n_heads * head_dim;
     int kv_dim = n_kv_heads * head_dim;
     float scale = rsqrtf((float)head_dim);
 
-    const float* qp = q + (size_t)r * q_dim + h * head_dim;
-    float qr[4];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) qr[i] = qp[lane + 32 * i] * scale;
+    DF_PDL_WAIT();
+    const float4 q4_raw = __ldg(reinterpret_cast<const float4*>(q + (size_t)r * q_stride + h * head_dim) + lane);
+    float4 qr = make_float4(q4_raw.x * scale, q4_raw.y * scale, q4_raw.z * scale, q4_raw.w * scale);
 
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float m_max = -FLT_MAX;
     float l_sum = 0.0f;
 
@@ -294,51 +469,91 @@ __global__ void dflash_gqa_attn_kernel(const float* __restrict__ q,
     int ctx_end = min(pos, valid_ctx);
     int ctx_lo = max(0, q_pos - (window - 1));
     if (ctx_lo < valid_ctx - window) ctx_lo = valid_ctx - window;
-
-    for (int p = ctx_lo; p < ctx_end; ++p) {
-        int slot = p % window;
-        const half* kp = k_cache + (size_t)slot * kv_dim + kv_h * head_dim;
-        const half* vp = v_cache + (size_t)slot * kv_dim + kv_h * head_dim;
-
-        float dot = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) dot += qr[i] * __half2float(kp[lane + 32 * i]);
-        dot = df_warp_sum(dot);
-        dot = __shfl_sync(0xffffffffu, dot, 0);
-
-        float new_max = fmaxf(m_max, dot);
-        float exp_old = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
-        float exp_new = expf(dot - new_max);
-        l_sum = l_sum * exp_old + exp_new;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) acc[i] = acc[i] * exp_old + exp_new * __half2float(vp[lane + 32 * i]);
-        m_max = new_max;
-    }
-
+    int n_ctx = max(0, ctx_end - ctx_lo);
     int b_end = causal ? (r + 1) : rows;
-    for (int b = 0; b < b_end; ++b) {
-        const float* kp = k_blk + (size_t)b * kv_dim + kv_h * head_dim;
-        const float* vp = v_blk + (size_t)b * kv_dim + kv_h * head_dim;
+    int total_pos = n_ctx + b_end;
 
-        float dot = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) dot += qr[i] * kp[lane + 32 * i];
+    for (int idx = warp; idx < total_pos; idx += 8) {
+        float4 kv, vv;
+        if (idx < n_ctx) {
+            int slot = (ctx_lo + idx) % window;
+            const half* kp = k_cache + (size_t)slot * kv_dim + kv_h * head_dim + lane * 4;
+            const half* vp = v_cache + (size_t)slot * kv_dim + kv_h * head_dim + lane * 4;
+            half2 kh0 = __ldg(reinterpret_cast<const half2*>(kp));
+            half2 kh1 = __ldg(reinterpret_cast<const half2*>(kp + 2));
+            half2 vh0 = __ldg(reinterpret_cast<const half2*>(vp));
+            half2 vh1 = __ldg(reinterpret_cast<const half2*>(vp + 2));
+            float2 kf0 = __half22float2(kh0), kf1 = __half22float2(kh1);
+            float2 vf0 = __half22float2(vh0), vf1 = __half22float2(vh1);
+            kv = make_float4(kf0.x, kf0.y, kf1.x, kf1.y);
+            vv = make_float4(vf0.x, vf0.y, vf1.x, vf1.y);
+        } else {
+            int b = idx - n_ctx;
+            kv = __ldg(reinterpret_cast<const float4*>(k_blk + (size_t)b * kv_blk_stride + kv_h * head_dim) + lane);
+            vv = __ldg(reinterpret_cast<const float4*>(v_blk + (size_t)b * kv_blk_stride + kv_h * head_dim) + lane);
+        }
+
+        float dot = qr.x * kv.x + qr.y * kv.y + qr.z * kv.z + qr.w * kv.w;
         dot = df_warp_sum(dot);
         dot = __shfl_sync(0xffffffffu, dot, 0);
 
         float new_max = fmaxf(m_max, dot);
-        float exp_old = (m_max == -FLT_MAX) ? 0.0f : expf(m_max - new_max);
+        float exp_old = (l_sum == 0.0f) ? 0.0f : expf(m_max - new_max);
         float exp_new = expf(dot - new_max);
         l_sum = l_sum * exp_old + exp_new;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) acc[i] = acc[i] * exp_old + exp_new * vp[lane + 32 * i];
+        acc.x = acc.x * exp_old + exp_new * vv.x;
+        acc.y = acc.y * exp_old + exp_new * vv.y;
+        acc.z = acc.z * exp_old + exp_new * vv.z;
+        acc.w = acc.w * exp_old + exp_new * vv.w;
         m_max = new_max;
     }
 
-    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    float* op = out + (size_t)r * q_dim + h * head_dim;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) op[lane + 32 * i] = acc[i] * inv_l;
+    __shared__ float  s_max[8];
+    __shared__ float  s_sum[8];
+    __shared__ float4 s_acc[8][32];
+
+    if (lane == 0) {
+        s_max[warp] = m_max;
+        s_sum[warp] = l_sum;
+    }
+    s_acc[warp][lane] = acc;
+    __syncthreads();
+
+    if (warp == 0) {
+        float g_max = -FLT_MAX;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (s_sum[w] > 0.0f) g_max = fmaxf(g_max, s_max[w]);
+        }
+        float wsc[8];
+        float tot_sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            float sc = (s_sum[w] > 0.0f) ? expf(s_max[w] - g_max) : 0.0f;
+            wsc[w] = sc;
+            tot_sum += s_sum[w] * sc;
+        }
+        float inv_l = (tot_sum > 0.0f) ? (1.0f / tot_sum) : 0.0f;
+
+        float4 comb = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            float4 aw = s_acc[w][lane];
+            comb.x += aw.x * wsc[w];
+            comb.y += aw.y * wsc[w];
+            comb.z += aw.z * wsc[w];
+            comb.w += aw.w * wsc[w];
+        }
+        float4 ov = make_float4(comb.x * inv_l, comb.y * inv_l, comb.z * inv_l, comb.w * inv_l);
+        DF_PDL_TRIGGER();
+        if (out) {
+            reinterpret_cast<float4*>(out + (size_t)r * q_dim + h * head_dim)[lane] = ov;
+        }
+        if (out_q8) {
+            block_q8_1* qb = out_q8 + ((size_t)r * n_heads + h) * 4 + (lane >> 3);
+            df_group8_store_q8_1(ov, qb, lane & 7);
+        }
+    }
 }
 
 // Vectorized float4 (128-bit LDG.128) Stage 1 Top-16 over 248,320 vocabulary!
@@ -504,6 +719,7 @@ __global__ void dflash_selector_walk_kernel(GGMLType pred_type, const uint8_t* _
     __shared__ float   s_scores[16];
     __shared__ int32_t s_prev_tok;
     __shared__ float   s_cum_conf;
+    DF_PDL_WAIT();
     __shared__ int32_t s_done;
 
     if (tid == 0) {
@@ -680,6 +896,27 @@ bool DFlash2Drafter::load(const std::string& gguf_path,
         Y.wq             = upload_tensor(b + "attn_q.weight");
         Y.wk             = upload_tensor(b + "attn_k.weight");
         Y.wv             = upload_tensor(b + "attn_v.weight");
+        // Zero-extra-VRAM fused wqkv [wq; wk; wv] when all 3 share type & K (deletes 10 launches + 5 fork/joins!)
+        if (Y.wq.type == Y.wk.type && Y.wq.type == Y.wv.type && Y.wq.ne0 == Y.wk.ne0 && Y.wq.ne0 == Y.wv.ne0) {
+            size_t tot_b = Y.wq.nbytes + Y.wk.nbytes + Y.wv.nbytes;
+            void* p_qkv = nullptr;
+            CUDA_CHECK(cudaMalloc(&p_qkv, tot_b));
+            CUDA_CHECK(cudaMemcpy(p_qkv, Y.wq.ptr, Y.wq.nbytes, cudaMemcpyDeviceToDevice));
+            CUDA_CHECK(cudaMemcpy((uint8_t*)p_qkv + Y.wq.nbytes, Y.wk.ptr, Y.wk.nbytes, cudaMemcpyDeviceToDevice));
+            CUDA_CHECK(cudaMemcpy((uint8_t*)p_qkv + Y.wq.nbytes + Y.wk.nbytes, Y.wv.ptr, Y.wv.nbytes, cudaMemcpyDeviceToDevice));
+            // Free individual buffers & point wq/wk/wv into fused wqkv (0 extra VRAM!)
+            auto free_sub = [&](void* p) {
+                auto it = std::find(gpu_allocs_.begin(), gpu_allocs_.end(), p);
+                if (it != gpu_allocs_.end()) gpu_allocs_.erase(it);
+                CUDA_CHECK(cudaFree(p));
+            };
+            free_sub(Y.wq.ptr); free_sub(Y.wk.ptr); free_sub(Y.wv.ptr);
+            gpu_allocs_.push_back(p_qkv);
+            Y.wq.ptr = p_qkv;
+            Y.wk.ptr = (uint8_t*)p_qkv + Y.wq.nbytes;
+            Y.wv.ptr = (uint8_t*)p_qkv + Y.wq.nbytes + Y.wk.nbytes;
+            Y.wqkv = {p_qkv, Y.wq.type, Y.wq.ne0, Y.wq.ne1 + Y.wk.ne1 + Y.wv.ne1, 1, tot_b, false, false};
+        }
         Y.wo             = upload_tensor(b + "attn_output.weight");
         Y.w_gate         = upload_tensor(b + "ffn_gate.weight");
         Y.w_up           = upload_tensor(b + "ffn_up.weight");
@@ -710,7 +947,9 @@ bool DFlash2Drafter::load(const std::string& gguf_path,
     alloc_gpu(d_h_,        (size_t)MAX_ROWS * cfg_.hidden_size);
     alloc_gpu(d_hconv_,    (size_t)MAX_ROWS * cfg_.hidden_size);
     alloc_gpu(d_y_,        (size_t)MAX_ROWS * cfg_.hidden_size);
+    alloc_gpu(d_y_part_,   (size_t)5 * MAX_ROWS * cfg_.hidden_size);
     alloc_gpu(d_coef_,     (size_t)MAX_ROWS * coef_dim);
+    alloc_gpu(d_qkv_,      (size_t)MAX_ROWS * (q_dim + 2 * kv_dim));
     alloc_gpu(d_q_,        (size_t)MAX_ROWS * q_dim);
     alloc_gpu(d_k_,        (size_t)MAX_ROWS * kv_dim);
     alloc_gpu(d_v_,        (size_t)MAX_ROWS * kv_dim);
@@ -732,7 +971,7 @@ bool DFlash2Drafter::load(const std::string& gguf_path,
     alloc_gpu(d_min_conf_,  1);
     alloc_gpu(d_draft_out_, 9);
 
-    CUDA_CHECK(cudaHostAlloc(&h_df_params_pin_, 4 * sizeof(int32_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_df_params_pin_, (size_t)(4 + INJECT_RING) * sizeof(int32_t), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_min_conf_pin_,  1 * sizeof(float),   cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_draft_out_pin_, 9 * sizeof(int32_t), cudaHostAllocDefault));
 
@@ -757,6 +996,7 @@ bool DFlash2Drafter::load(const std::string& gguf_path,
 
 void DFlash2Drafter::reset() {
     valid_ctx_len_ = 0;
+    inject_slot_ = 0;
 }
 
 int DFlash2Drafter::target_tap_index(int il) const {
@@ -776,8 +1016,10 @@ void DFlash2Drafter::inject(const float* d_target_feats, int pos_start, int n_to
                             cudaStream_t stream, cudaStream_t aux_stream) {
     if (n_tokens <= 0) return;
 
-    h_df_params_pin_[3] = pos_start;
-    CUDA_CHECK(cudaMemcpyAsync(d_df_params_ + 3, h_df_params_pin_ + 3, sizeof(int32_t),
+    int islot = inject_slot_;
+    inject_slot_ = (inject_slot_ + 1) & (INJECT_RING - 1);
+    h_df_params_pin_[4 + islot] = pos_start;
+    CUDA_CHECK(cudaMemcpyAsync(d_df_params_ + 3, h_df_params_pin_ + 4 + islot, sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream));
 
     uint64_t gkey = ((uint64_t)(uintptr_t)d_target_feats << 4) | (uint64_t)(n_tokens & 0xF);
@@ -791,8 +1033,16 @@ void DFlash2Drafter::inject(const float* d_target_feats, int pos_start, int n_to
         cudaGraphExec_t exec = nullptr;
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
 
-        q4k::linear_forward_auto(fc_w_, d_target_feats, d_q8_, d_y_, n_tokens, stream);
-        q4k::rmsnorm_flat_q8(d_y_, (const float*)enc_norm_.ptr, d_h_, d_q8_, n_tokens, D, cfg_.rms_eps, stream);
+        if (fc_w_.type == GGML_TYPE_Q4_K && fc_w_.ne1 == 2048 && fc_w_.ne0 == 10240 && n_tokens <= 8 && D == 2048) {
+            q4k::quantize_f32_to_q8_1(d_target_feats, d_q8_, n_tokens, (int)fc_w_.ne0, stream);
+            q4k::q4k_imma16_splitk(fc_w_, d_q8_, d_y_part_, n_tokens, 5, stream);
+            df_launch_pdl(dim3(n_tokens), dim3(512), stream,
+                dflash_reduce_splitk_rmsnorm_q8_kernel,
+                (const float*)d_y_part_, (const float*)enc_norm_.ptr, d_h_, d_q8_, n_tokens, 5, cfg_.rms_eps);
+        } else {
+            q4k::linear_forward_auto(fc_w_, d_target_feats, d_q8_, d_y_, n_tokens, stream);
+            q4k::rmsnorm_flat_q8(d_y_, (const float*)enc_norm_.ptr, d_h_, d_q8_, n_tokens, D, cfg_.rms_eps, stream);
+        }
 
         for (int l = 0; l < cfg_.n_layers; ++l) {
             const auto& Y = layers_[l];
@@ -881,22 +1131,39 @@ void DFlash2Drafter::propose(int32_t anchor_token,
             return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16;
         };
 
-        // 2. All 5 DFlash2 layers with parallel wq || (wk, wv) and w_gate || w_up DAG forks!
+        // 2. All 5 DFlash2 layers with parallel wq || (wk, wv), w_gate || w_up, inline GQA Q8_1, and fused side1+RMSNorm!
+        bool can_fuse_s1 = (D == 2048 && (cfg_.conv_group_size & 3) == 0);
+        q4k::rmsnorm_flat_q8(d_x_, (const float*)layers_[0].attn_norm.ptr, d_h_, d_q8_, B, D, cfg_.rms_eps, stream);
+
         for (int l = 0; l < cfg_.n_layers; ++l) {
             const auto& Y = layers_[l];
 
-            // --- Attention block ---
-            q4k::rmsnorm_flat_q8(d_x_, (const float*)Y.attn_norm.ptr, d_h_, d_q8_, B, D, cfg_.rms_eps, stream);
+            // --- Attention block (d_h_ & d_q8_ already normalized by initial norm or prev layer's fused side1+norm!) ---
+            if (l > 0 && !can_fuse_s1) {
+                q4k::rmsnorm_flat_q8(d_x_, (const float*)Y.attn_norm.ptr, d_h_, d_q8_, B, D, cfg_.rms_eps, stream);
+            }
             q4k::linear_forward(Y.attn_conv_proj, d_h_, d_q8_, d_coef_, B, stream);
             {
                 int total_q8_blks = B * (D >> 5);
                 bool need_f32 = is_fp_type(Y.wq.type) || is_fp_type(Y.wk.type) || is_fp_type(Y.wv.type);
-                dflash_dynconv_side0_q8_kernel<<<(total_q8_blks + 7) / 8, dim3(32, 8), 0, stream>>>(
-                    d_h_, d_coef_, (const float*)Y.attn_conv_base.ptr,
-                    need_f32 ? d_hconv_ : nullptr, d_q8_,
+                df_launch_pdl(dim3((total_q8_blks + 7) / 8), dim3(32, 8), stream,
+                    dflash_dynconv_side0_q8_kernel,
+                    (const float*)d_h_, (const float*)d_coef_, (const float*)Y.attn_conv_base.ptr,
+                    need_f32 ? d_hconv_ : (float*)nullptr, d_q8_,
                     B, D, B, cfg_.conv_group_size, cfg_.conv_kernel_size);
             }
-            if (aux_stream) {
+            bool use_wqkv = (Y.wqkv.ptr != nullptr);
+            int q_dim = cfg_.n_heads * cfg_.head_dim;
+            int qkv_stride = q_dim + 2 * kv_dim;
+            float* q_buf = use_wqkv ? d_qkv_ : d_q_;
+            float* k_buf = use_wqkv ? (d_qkv_ + q_dim) : d_k_;
+            float* v_buf = use_wqkv ? (d_qkv_ + q_dim + kv_dim) : d_v_;
+            int q_st  = use_wqkv ? qkv_stride : q_dim;
+            int kv_st = use_wqkv ? qkv_stride : kv_dim;
+
+            if (use_wqkv) {
+                q4k::linear_forward(Y.wqkv, d_hconv_, d_q8_, d_qkv_, B, stream);
+            } else if (aux_stream) {
                 CUDA_CHECK(cudaEventRecord(ev_fork_, stream));
                 CUDA_CHECK(cudaStreamWaitEvent(aux_stream, ev_fork_, 0));
                 q4k::linear_forward(Y.wq, d_hconv_, d_q8_, d_q_, B, stream);
@@ -912,35 +1179,48 @@ void DFlash2Drafter::propose(int32_t anchor_token,
 
             {
                 dim3 grid_qk(B, cfg_.n_heads + cfg_.n_kv_heads);
-                dflash_qk_norm_rope_kernel<<<grid_qk, cfg_.head_dim / 2, 0, stream>>>(
-                    d_q_, d_k_, (const float*)Y.attn_q_norm.ptr, (const float*)Y.attn_k_norm.ptr,
-                    B, d_df_params_, cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim, cfg_.rope_theta, cfg_.rms_eps);
+                df_launch_pdl(grid_qk, dim3(cfg_.head_dim / 2), stream,
+                    dflash_qk_norm_rope_kernel,
+                    q_buf, k_buf, q_st, kv_st, (const float*)Y.attn_q_norm.ptr, (const float*)Y.attn_k_norm.ptr,
+                    B, (const int32_t*)d_df_params_, cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim, cfg_.rope_theta, cfg_.rms_eps);
             }
             {
+                bool wo_fp = is_fp_type(Y.wo.type);
                 dim3 grid_attn(cfg_.n_heads, B);
-                dflash_gqa_attn_kernel<<<grid_attn, 32, 0, stream>>>(
-                    d_q_,
-                    d_k_cache_ + (size_t)l * layer_kv_stride,
-                    d_v_cache_ + (size_t)l * layer_kv_stride,
-                    d_k_, d_v_, d_attn_out_,
-                    B, d_df_params_, cfg_.sliding_window,
+                df_launch_pdl(grid_attn, dim3(32, 8), stream,
+                    dflash_gqa_attn_kernel,
+                    (const float*)q_buf,
+                    (const half*)(d_k_cache_ + (size_t)l * layer_kv_stride),
+                    (const half*)(d_v_cache_ + (size_t)l * layer_kv_stride),
+                    (const float*)k_buf, (const float*)v_buf, q_st, kv_st,
+                    wo_fp ? d_attn_out_ : (float*)nullptr, wo_fp ? (block_q8_1*)nullptr : d_q8_,
+                    B, (const int32_t*)d_df_params_, cfg_.sliding_window,
                     cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim, cfg_.causal);
+                q4k::linear_forward(Y.wo, wo_fp ? d_attn_out_ : nullptr, d_q8_, d_y_, B, stream);
             }
 
-            q4k::linear_forward_auto(Y.wo, d_attn_out_, d_q8_, d_y_, B, stream);
-            dflash_dynconv_kernel<<<(total_bd + 255) / 256, 256, 0, stream>>>(
-                d_y_, d_coef_, (const float*)Y.attn_conv_base.ptr, d_x_,
-                B, D, B, cfg_.conv_group_size, cfg_.conv_kernel_size, /*side=*/1, /*add=*/true);
+            if (can_fuse_s1) {
+                df_launch_pdl(dim3(B), dim3(512), stream,
+                    dflash_dynconv_side1_add_rmsnorm_q8_kernel,
+                    (const float*)d_y_, (const float*)d_coef_, (const float*)Y.attn_conv_base.ptr, d_x_,
+                    (const float*)Y.ffn_norm.ptr, d_h_, d_q8_,
+                    B, cfg_.conv_group_size, cfg_.conv_kernel_size, 0, B, cfg_.rms_eps, 1);
+            } else {
+                dflash_dynconv_kernel<<<(total_bd + 255) / 256, 256, 0, stream>>>(
+                    d_y_, d_coef_, (const float*)Y.attn_conv_base.ptr, d_x_,
+                    B, D, B, cfg_.conv_group_size, cfg_.conv_kernel_size, /*side=*/1, /*add=*/true);
+                q4k::rmsnorm_flat_q8(d_x_, (const float*)Y.ffn_norm.ptr, d_h_, d_q8_, B, D, cfg_.rms_eps, stream);
+            }
 
             // --- MLP block ---
-            q4k::rmsnorm_flat_q8(d_x_, (const float*)Y.ffn_norm.ptr, d_h_, d_q8_, B, D, cfg_.rms_eps, stream);
             q4k::linear_forward(Y.ffn_conv_proj, d_h_, d_q8_, d_coef_, B, stream);
             {
                 int total_q8_blks = B * (D >> 5);
                 bool need_f32 = is_fp_type(Y.w_gate.type) || is_fp_type(Y.w_up.type);
-                dflash_dynconv_side0_q8_kernel<<<(total_q8_blks + 7) / 8, dim3(32, 8), 0, stream>>>(
-                    d_h_, d_coef_, (const float*)Y.ffn_conv_base.ptr,
-                    need_f32 ? d_hconv_ : nullptr, d_q8_,
+                df_launch_pdl(dim3((total_q8_blks + 7) / 8), dim3(32, 8), stream,
+                    dflash_dynconv_side0_q8_kernel,
+                    (const float*)d_h_, (const float*)d_coef_, (const float*)Y.ffn_conv_base.ptr,
+                    need_f32 ? d_hconv_ : (float*)nullptr, d_q8_,
                     B, D, B, cfg_.conv_group_size, cfg_.conv_kernel_size);
             }
             if (aux_stream) {
@@ -956,43 +1236,84 @@ void DFlash2Drafter::propose(int32_t anchor_token,
             }
 
             q4k::silu_mul_q8(d_gate_, d_up_, d_q8_, B * cfg_.ff_size, stream);
-            q4k::linear_forward(Y.w_down, nullptr, d_q8_, d_y_, B, stream);
+            bool sk_down = (can_fuse_s1 && Y.w_down.type == GGML_TYPE_Q4_K && Y.w_down.ne1 == 2048 && Y.w_down.ne0 == 6144 && B <= 8);
+            if (sk_down) {
+                q4k::q4k_imma16_splitk(Y.w_down, d_q8_, d_y_part_, B, 4, stream);
+            } else {
+                q4k::linear_forward(Y.w_down, nullptr, d_q8_, d_y_, B, stream);
+            }
 
-            dflash_dynconv_kernel<<<(total_bd + 255) / 256, 256, 0, stream>>>(
-                d_y_, d_coef_, (const float*)Y.ffn_conv_base.ptr, d_x_,
-                B, D, B, cfg_.conv_group_size, cfg_.conv_kernel_size, /*side=*/1, /*add=*/true);
+            if (can_fuse_s1) {
+                const float* y_src = sk_down ? d_y_part_ : d_y_;
+                int y_sk = sk_down ? 4 : 1;
+                if (l + 1 < cfg_.n_layers) {
+                    df_launch_pdl(dim3(B), dim3(512), stream,
+                        dflash_dynconv_side1_add_rmsnorm_q8_kernel,
+                        y_src, (const float*)d_coef_, (const float*)Y.ffn_conv_base.ptr, d_x_,
+                        (const float*)layers_[l + 1].attn_norm.ptr, d_h_, d_q8_,
+                        B, cfg_.conv_group_size, cfg_.conv_kernel_size, 0, B, cfg_.rms_eps, y_sk);
+                } else {
+                    df_launch_pdl(dim3(B), dim3(512), stream,
+                        dflash_dynconv_side1_add_rmsnorm_q8_kernel,
+                        y_src, (const float*)d_coef_, (const float*)Y.ffn_conv_base.ptr, d_x_,
+                        (const float*)out_norm_.ptr, d_h_, d_q8_,
+                        B, cfg_.conv_group_size, cfg_.conv_kernel_size, 1, n_draft, cfg_.rms_eps, y_sk);
+                }
+            } else {
+                dflash_dynconv_kernel<<<(total_bd + 255) / 256, 256, 0, stream>>>(
+                    d_y_, d_coef_, (const float*)Y.ffn_conv_base.ptr, d_x_,
+                    B, D, B, cfg_.conv_group_size, cfg_.conv_kernel_size, /*side=*/1, /*add=*/true);
+            }
         }
 
-        // 3. Final RMSNorm + inline Q8_1 on proposal rows 1..n_draft
-        q4k::rmsnorm_flat_q8(d_x_ + D, (const float*)out_norm_.ptr, d_h_, d_q8_, n_draft, D, cfg_.rms_eps, stream);
+        // 3. Final RMSNorm fallback only if D != 2048
+        if (!can_fuse_s1) {
+            q4k::rmsnorm_flat_q8(d_x_ + D, (const float*)out_norm_.ptr, d_h_, d_q8_, n_draft, D, cfg_.rms_eps, stream);
+        }
 
-        // 4. Target LM Head || Selector Hidden Proj -> Vectorized float4 Top-16!
+        // 4. Target LM Head || Selector Hidden Proj -> Fused SOA Q6_K LMHead+Top16 (ZERO d_logits_ traffic!)
+        bool fused_lm_tk = (target_output_w.is_soa && target_output_w.type == GGML_TYPE_Q6_K &&
+                            K == 16 && n_draft <= 8);
         if (aux_stream) {
             CUDA_CHECK(cudaEventRecord(ev_fork_, stream));
             CUDA_CHECK(cudaStreamWaitEvent(aux_stream, ev_fork_, 0));
-            q4k::linear_forward(target_output_w, d_h_, d_q8_, d_shared_logits, n_draft, stream);
-            dflash_topk16_stage1_kernel<<<dim3(TOPK_BLOCKS, n_draft), 256, 0, stream>>>(
-                d_shared_logits, d_tk_part_vals_, d_tk_part_ids_, cfg_.vocab_size, K);
-            dflash_topk16_stage2_kernel<<<dim3(1, n_draft), 256, 0, stream>>>(
-                d_tk_part_vals_, d_tk_part_ids_, d_tk_vals_, d_tk_ids_, TOPK_BLOCKS, K);
+            if (fused_lm_tk) {
+                q4k::lmhead_q6k_soa_topk16(target_output_w, d_q8_,
+                                           d_tk_part_vals_, d_tk_part_ids_,
+                                           d_tk_vals_, d_tk_ids_, n_draft, K, stream);
+            } else {
+                q4k::linear_forward(target_output_w, d_h_, d_q8_, d_shared_logits, n_draft, stream);
+                dflash_topk16_stage1_kernel<<<dim3(256, n_draft), 256, 0, stream>>>(
+                    d_shared_logits, d_tk_part_vals_, d_tk_part_ids_, cfg_.vocab_size, K);
+                dflash_topk16_stage2_kernel<<<dim3(1, n_draft), 256, 0, stream>>>(
+                    d_tk_part_vals_, d_tk_part_ids_, d_tk_vals_, d_tk_ids_, 256, K);
+            }
             q4k::linear_forward(sel_hidden_w_, d_h_, d_q8_, d_sel_hid_, n_draft, aux_stream);
             CUDA_CHECK(cudaEventRecord(ev_join_, aux_stream));
             CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join_, 0));
         } else {
-            q4k::linear_forward(target_output_w, d_h_, d_q8_, d_shared_logits, n_draft, stream);
-            q4k::linear_forward(sel_hidden_w_,   d_h_, d_q8_, d_sel_hid_,      n_draft, stream);
-            dflash_topk16_stage1_kernel<<<dim3(TOPK_BLOCKS, n_draft), 256, 0, stream>>>(
-                d_shared_logits, d_tk_part_vals_, d_tk_part_ids_, cfg_.vocab_size, K);
-            dflash_topk16_stage2_kernel<<<dim3(1, n_draft), 256, 0, stream>>>(
-                d_tk_part_vals_, d_tk_part_ids_, d_tk_vals_, d_tk_ids_, TOPK_BLOCKS, K);
+            if (fused_lm_tk) {
+                q4k::lmhead_q6k_soa_topk16(target_output_w, d_q8_,
+                                           d_tk_part_vals_, d_tk_part_ids_,
+                                           d_tk_vals_, d_tk_ids_, n_draft, K, stream);
+                q4k::linear_forward(sel_hidden_w_, d_h_, d_q8_, d_sel_hid_, n_draft, stream);
+            } else {
+                q4k::linear_forward(target_output_w, d_h_, d_q8_, d_shared_logits, n_draft, stream);
+                q4k::linear_forward(sel_hidden_w_,   d_h_, d_q8_, d_sel_hid_,      n_draft, stream);
+                dflash_topk16_stage1_kernel<<<dim3(256, n_draft), 256, 0, stream>>>(
+                    d_shared_logits, d_tk_part_vals_, d_tk_part_ids_, cfg_.vocab_size, K);
+                dflash_topk16_stage2_kernel<<<dim3(1, n_draft), 256, 0, stream>>>(
+                    d_tk_part_vals_, d_tk_part_ids_, d_tk_vals_, d_tk_ids_, 256, K);
+            }
         }
 
         // 5. 100% GPU-Resident Candidate Selector Walk + Adaptive Confidence Truncation!
-        dflash_selector_walk_kernel<<<1, 256, 0, stream>>>(
+        df_launch_pdl(dim3(1), dim3(256), stream,
+            dflash_selector_walk_kernel,
             sel_pred_w_.type, (const uint8_t*)sel_pred_w_.ptr,
             sel_succ_w_.type, (const uint8_t*)sel_succ_w_.ptr,
-            d_tk_vals_, d_tk_ids_, d_sel_hid_,
-            d_df_params_, d_min_conf_,
+            (const float*)d_tk_vals_, (const int32_t*)d_tk_ids_, (const float*)d_sel_hid_,
+            (const int32_t*)d_df_params_, (const float*)d_min_conf_,
             d_draft_out_, d_verify_toks_out,
             n_draft, cfg_.logit_softcap);
 

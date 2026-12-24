@@ -220,14 +220,15 @@ private:
     std::vector<int> layer_to_recr_idx_;
     std::vector<int> layer_to_full_idx_;
 
-    float* d_gdn_state_           = nullptr; // [n_recr, 32, 128, 128]
-    float* d_gdn_conv_state_      = nullptr; // [n_recr, 3, 8192]
+    float* d_gdn_state_           = nullptr; // [n_recr, 32, 128, 128] (buffer 0)
+    float* d_gdn_conv_state_      = nullptr; // [n_recr, 3, 8192]      (buffer 0)
     float* d_ple_conv_state_      = nullptr; // [9, 8192]
 
-    // Speculative rollback snapshots & traces (allocated only when dflash_ is loaded!)
-    float* d_gdn_state_snap_      = nullptr;
-    float* d_gdn_conv_state_snap_ = nullptr;
+    // Speculative rollback double-buffers & traces (buffer 1 = zero-copy ping-pong snapshot!)
+    float* d_gdn_state_snap_      = nullptr; // [n_recr, 32, 128, 128] (buffer 1)
+    float* d_gdn_conv_state_snap_ = nullptr; // [n_recr, 3, 8192]      (buffer 1)
     float* d_ple_conv_state_snap_ = nullptr;
+    int    gdn_state_buf_         = 0;       // active GDN state buffer index (0 or 1, 0-copy ping-pong!)
     float* d_trace_q_             = nullptr; // [n_recr, MAX_BATCH, 2048]
     float* d_trace_k_             = nullptr; // [n_recr, MAX_BATCH, 2048]
     float* d_trace_v_             = nullptr; // [n_recr, MAX_BATCH, 4096]
@@ -287,15 +288,18 @@ private:
     block_q8_1* d_x_q8_        = nullptr; // [MAX_BATCH, 8192/32]
     block_q8_1* d_sh_inter_q8_ = nullptr; // [MAX_BATCH, 512/32] (dedicated so Shared Expert runs parallel with Routed MoE!)
     float*      d_moe_inter_f32_= nullptr;// [MAX_BATCH * 8, 512] (16-128 KB, 100% L2-resident!)
+    block_q8_1* d_moe_inter_q8_ = nullptr;// [MAX_BATCH * 8, 16]  (5-40 KB, pre-quantized ONCE for coalesced MoE Down!)
     float*      d_moe_part_    = nullptr; // [MAX_BATCH * 8, 2048]
     ExpertGroupTask* d_groups_ = nullptr; // [MAX_BATCH * 8]
     int32_t*    d_n_groups_    = nullptr; // [1]
     float*      d_logits_      = nullptr; // [MAX_BATCH, vocab_size]
     int32_t*    d_argmax_      = nullptr; // [MAX_BATCH]
 
-    // Tiny pinned host buffers (< 100 KB total)
-    int32_t*    h_tok_ids_pin_ = nullptr; // [MAX_BATCH]
-    int32_t*    h_pos_pin_     = nullptr; // [1]
+    // Tiny pinned host buffers (< 100 KB total; 1024-slot ring avoids async prefill overwrites!)
+    static constexpr int PIN_RING = 1024;
+    int         pin_slot_      = 0;
+    int32_t*    h_tok_ids_pin_ = nullptr; // [PIN_RING * MAX_BATCH]
+    int32_t*    h_pos_pin_     = nullptr; // [PIN_RING]
     int32_t*    h_argmax_pin_  = nullptr; // [MAX_BATCH]
     float*      h_ple_pin_     = nullptr; // [MAX_BATCH, 2048] (only used if Engram falls back to host mmap)
 
@@ -317,7 +321,7 @@ private:
                      const float* d_prev_inject    = nullptr,
                      bool already_normed_q8        = false);
 
-    void emit_layer_delta_net(int il, const float* d_cur, float* d_out, int M, bool save_trace, bool parallel_dag);
+    void emit_layer_delta_net(int il, const float* d_cur, float* d_out, int M, bool save_trace, bool parallel_dag, bool split_state_io = false);
     void emit_layer_full_attn(int il, const float* d_cur, float* d_out, int M, int pos_start,
                               const int32_t* d_pos_start, bool parallel_dag);
     void emit_layer_moe(int il, const float* d_cur, float* d_out, int M, bool parallel_dag,
@@ -337,5 +341,5 @@ private:
                        bool snapshot_first,
                        bool tokens_already_on_gpu = false);
 
-    void restore_and_replay_recurrent_states(int n_accept);
+    void restore_and_replay_recurrent_states(int n_accept, int src_buf, cudaStream_t stream = nullptr);
 };

@@ -19,6 +19,8 @@ struct DeviceTensor {
     int64_t  ne1    = 0; // outer / N dim (rows)
     int64_t  ne2    = 1;
     size_t   nbytes = 0;
+    bool     is_soa = false;             // zero-overhead SOA repacked layout (Q8_0: qs then d; Q6_K: ql,qh,sc,d)
+    bool     is_hc_interleaved = false;  // HC up Q6_K [4, D] repacked as [D, 4] for adjacent stream loads
 };
 
 // Direct contiguous pure-VRAM routed expert descriptor per layer (zero slot table, zero misses!)
@@ -32,6 +34,9 @@ struct LayerRoutedExperts {
     size_t   gate_exp_bytes = 0;
     size_t   up_exp_bytes   = 0;
     size_t   down_exp_bytes = 0;
+    bool     gate_is_soa    = false;
+    bool     up_is_soa      = false;
+    bool     down_is_soa    = false;
 };
 
 // Grouped descriptor for batched MoE execution (read each unique expert ONCE from GDDR7 across M=1..8 tokens)
@@ -109,10 +114,17 @@ void linear_forward_auto(
 
 // Tuning knobs for live RTX 5090 microbenchmarking (defaults chosen for 170 SMs)
 struct KernelTuning {
-    bool use_q5k_coop4       = true;  // 1536 CTAs vs 192-CTA IMMA tail-wave on 170 SMs
-    bool use_q4k_coop4_small = true;  // 512/768 CTAs vs 32/96-CTA IMMA for DFlash2 on 170 SMs
-    bool use_lmhead_imma     = true;  // Q6_K LMHead 32-row IMMA vs 8-row coop4
-    bool use_q8_4row_medn    = true;  // 4 rows/CTA (512 CTAs) for N=2048 Q6_K/Q8_0 on 170 SMs
+    bool use_q5k_imma16      = true;  // 16-row/CTA m16n8k32 for N>=6144 (768 CTAs, 8.0-9.2 us M=1..8!)
+    bool use_q5k_coop4       = false;
+    bool use_q4k_imma16      = true;  // 16-row/CTA m16n8k32 for N>=6144 (384 CTAs, 7.08 us M=8!)
+    bool use_q4k_coop4_small = true;  // 4-row/CTA (512 CTAs) for N<=4096 (2.75-5.46 us!)
+    bool use_q6k_imma16      = false; // 8-row beats imma16 on cold GDDR7 at BOTH M=1 (10.39 vs 11.41 us) & M=5 (11.43 vs 12.40 us)!
+    bool use_q8_imma16       = false; // coop16 4-row/8-row beats IMMA16 by 2-4x on Q8_0 M<=8!
+    bool use_lmhead_imma     = true;  // Q6_K LMHead 32-row IMMA (7,760 CTAs, 255-268 us!)
+    bool use_q8_4row_medn    = true;  // 4 rows/CTA (512 CTAs = 3.01 waves) for N<=4096 on 170 SMs
+    bool use_iq_ldg_grid     = true;  // Blackwell 128KB L1 __ldg IQ codebooks (0 SMEM copy, 0 64-bit bank conflicts)
+    bool use_moe_down_64row  = false; // 32 rows/CTA + pre-quantized inter_q8 + coalesced part_out wins at ALL M!
+    bool use_pdl             = true;  // Blackwell sm_120 Programmatic Dependent Launch (overlaps tail waves in CUDA Graphs!)
 };
 KernelTuning& kernel_tuning();
 
@@ -148,6 +160,16 @@ void hc_up_from_f32(
     const float*        lo_f32,     // [M, 256]
     float*              gate_out,   // [M, 8192]
     int M,
+    cudaStream_t stream);
+
+// Fused HC Up + Pre-Gated Combine + Inline Q8_1 (DELETES all 81 hc_pre_gated_q8 launches + d_gate_hc R/W!)
+void hc_up_pre_gated_q8(
+    const DeviceTensor& W,          // Q6_K or Q8_0 [hc*D, 256]
+    const float*        lo_f32,     // [M, 256]
+    const float*        xn,         // [M, hc, D]
+    float*              cur_f32,    // [M, D]
+    block_q8_1*         cur_q8,     // [M, D/32]
+    int M, int hc, int D,
     cudaStream_t stream);
 
 void rmsnorm_flat(const float* x, const float* gamma, float* out,
@@ -205,7 +227,8 @@ void gdn_conv1d_prep_qk_bg(
     float*       trace_v,       // [MAX_BATCH, 4096]
     float*       trace_g,       // [MAX_BATCH, 32]
     float*       trace_b,       // [MAX_BATCH, 32]
-    int M, float eps, cudaStream_t stream);
+    int M, float eps, cudaStream_t stream,
+    const float* conv_state_in = nullptr); // optional separate read buffer for zero-copy double-buffered speculation!
 
 // Register-tiled Gated DeltaNet state update & output (reads contiguous V [M, 4096])
 void gdn_recurrent_step_v(
@@ -214,9 +237,10 @@ void gdn_recurrent_step_v(
     const float* v_in,        // [M, 32, 128] (contiguous 4096!)
     const float* gate_log,    // [M, 32]
     const float* beta,        // [M, 32]
-    float*       state,       // [32, 128, 128] updated in-place
+    float*       state,       // [32, 128, 128] updated in-place (or written from state_in!)
     float*       attn_out,    // [M, 32, 128]
-    int M, cudaStream_t stream);
+    int M, cudaStream_t stream,
+    const float* state_in = nullptr); // optional separate read buffer (deletes 62.9 MB snapshot memcpy!)
 
 // Fused Multi-Layer Restore + Accepted-Token Replay for ALL 30 Gated DeltaNet layers in 2 launches!
 // Reads directly from snapshot -> replays n_accept tokens in registers -> writes final state ONCE (3x less traffic!).
@@ -280,7 +304,8 @@ void attn_gqa_gated_i8(
     float*         out,
     int M, int pos_start, int n_heads, int n_kv_heads, int head_dim,
     cudaStream_t stream,
-    const int32_t* d_pos_start = nullptr);
+    const int32_t* d_pos_start = nullptr,
+    block_q8_1*    out_q8      = nullptr);
 
 void qsa_indexer_update_and_select(
     const float* q_idx_raw,
@@ -308,6 +333,20 @@ void moe_router_topk_and_build_groups(
     int M, int n_experts, int K,
     cudaStream_t stream);
 
+// Fused F32 Router GEMM (256x2048) + L2-Coherent Last-CTA Softmax + Top-8 + Parallel Group Builder!
+// Collapses router linear_forward + moe_router_topk_and_build_groups into 1 single kernel (deletes 40 launches/step!)
+void moe_router_f32_topk_build_groups(
+    const DeviceTensor&       W_router,    // F32 [256, 2048]
+    const float*              x_f32,       // [M, 2048]
+    float*                    logits_buf,  // [M, 256] scratch
+    const LayerRoutedExperts& exps,
+    ExpertGroupTask*          d_groups_out,// [M * 8]
+    int32_t*                  d_n_groups,  // [1]
+    int M, int n_experts, int K,
+    cudaStream_t stream,
+    const float*              W_shexp_scalar = nullptr, // optional F32 [2048] fused into CTA 256!
+    float*                    sh_scalar_out  = nullptr); // optional [M]
+
 // 170-SM Phase 1: 8 rows/CTA (512 CTAs at M=1 = 3.01 waves!) -> L2-resident inter_f32 [total_pairs, 512]
 void moe_gate_up_silu_f32(
     const ExpertGroupTask* d_groups,
@@ -319,7 +358,8 @@ void moe_gate_up_silu_f32(
     int                    inter,      // 512
     cudaStream_t           stream,
     GGMLType               known_gate_type,
-    GGMLType               known_up_type);
+    GGMLType               known_up_type,
+    bool                   is_soa = false);
 
 // 170-SM Phase 2: 32 rows/CTA (512 CTAs at M=1 = 3.01 waves!), inline SMEM Q8_1 quant of inter_f32 -> atomic-free part_out!
 void moe_down_part_from_f32(
@@ -334,12 +374,52 @@ void moe_down_part_from_f32(
     cudaStream_t           stream,
     GGMLType               known_down_type);
 
-// Fused Shared Expert Gate+Up+SiLU+Q8_1 for Q8_0 (reads x_q8 once, eliminates d_sh_gate/d_sh_up round-trips!)
+// Quantize MoE GateUp inter_f32 ONCE into L2-resident inter_q8 + Coalesced-Write Pre-Quantized MoE Down!
+void quantize_moe_inter_f32_to_q8_1(
+    const ExpertGroupTask* d_groups,
+    int                    max_groups,
+    const int32_t*         d_n_groups,
+    const float*           inter_f32,  // [M*8, 512]
+    block_q8_1*            inter_q8,   // [M*8, 16]
+    int                    M_pairs_max,
+    int                    inter,      // 512
+    cudaStream_t           stream);
+
+void moe_down_part_from_q8(
+    const ExpertGroupTask* d_groups,
+    int                    max_groups,
+    const int32_t*         d_n_groups,
+    const block_q8_1*      inter_q8,   // [M*8, 16]
+    float*                 part_out,   // [M * 8 * D]
+    int                    inter,      // 512
+    int                    D,          // 2048
+    int                    K_experts,  // 8
+    cudaStream_t           stream,
+    GGMLType               known_down_type,
+    bool                   is_soa = false);
+
+// Fused Shared Expert Gate+Up+SiLU+Q8_1 for Q8_0 (legacy 16-CTA version)
 void shexp_gate_up_silu_q8_q8_0(
     const DeviceTensor& W_gate, // Q8_0 [512, 2048]
     const DeviceTensor& W_up,   // Q8_0 [512, 2048]
     const block_q8_1*   x_q8,   // [M, 64]
     block_q8_1*         out_q8, // [M, 16]
+    int M,
+    cudaStream_t stream);
+
+// 170-SM 256-CTA Shared Expert Pair (256 CTAs vs 16 CTAs -> 3-4.5x faster, 100% L2-resident!)
+void shexp_gate_up_silu_f32_q8_0(
+    const DeviceTensor& W_gate,  // Q8_0 [512, 2048]
+    const DeviceTensor& W_up,    // Q8_0 [512, 2048]
+    const block_q8_1*   x_q8,    // [M, 64]
+    float*              out_f32, // [M, 512]
+    int M,
+    cudaStream_t stream);
+
+void shexp_down_from_f32_q8_0(
+    const DeviceTensor& W_down,    // Q8_0 [2048, 512]
+    const float*        inter_f32, // [M, 512]
+    float*              out,       // [M, 2048]
     int M,
     cudaStream_t stream);
 
@@ -370,5 +450,19 @@ void moe_reduce_shexp_hc_rmsnorm_q8(
 
 // 2-stage 64-CTA float4 Greedy Argmax (also supports optional writeback to d_tok_in_out[0] for zero-copy M=1 loop)
 void argmax_f32(const float* logits, int32_t* out_ids, int M, int V, cudaStream_t stream);
+
+// Fused SOA Q6_K LMHead + Argmax (510 CTAs = 3.00 waves on 170 SMs, ZERO d_logits_ GDDR7 write -> 1,576 GB/s!)
+void lmhead_q6k_soa_argmax(const DeviceTensor& W, const block_q8_1* x_q8,
+                           int32_t* out_ids, int M, cudaStream_t stream);
+
+// Fused SOA Q6_K LMHead + Top-16 for DFlash2 (510 CTAs, ZERO d_logits_ GDDR7 write!)
+void lmhead_q6k_soa_topk16(const DeviceTensor& W, const block_q8_1* x_q8,
+                           float* part_vals, int32_t* part_ids,
+                           float* out_vals, int32_t* out_ids,
+                           int M, int top_k, cudaStream_t stream);
+
+// Split-K Q4_K IMMA16 for wide-K DFlash2 projections (w_down 2048x6144 sk=4, fc_w 2048x10240 sk=5!)
+void q4k_imma16_splitk(const DeviceTensor& W, const block_q8_1* x_q8,
+                       float* y_part, int M, int split_k, cudaStream_t stream);
 
 } // namespace q4k

@@ -1,4 +1,5 @@
 build/
+qwen4-5090
 qwen4-cuda
 *.gguf
 *.bin

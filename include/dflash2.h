@@ -38,6 +38,7 @@ struct DFlash2LayerWeights {
     DeviceTensor wq;
     DeviceTensor wk;
     DeviceTensor wv;
+    DeviceTensor wqkv; // zero-extra-VRAM concatenated [wq; wk; wv] for single-launch propose!
     DeviceTensor wo;
     DeviceTensor w_gate;
     DeviceTensor w_up;
@@ -112,7 +113,9 @@ private:
     float*      d_h_         = nullptr;
     float*      d_hconv_     = nullptr;
     float*      d_y_         = nullptr;
+    float*      d_y_part_    = nullptr; // [5, MAX_ROWS, D] for Split-K Q4_K w_down / fc_w!
     float*      d_coef_      = nullptr;
+    float*      d_qkv_       = nullptr; // [MAX_ROWS, q_dim + 2*kv_dim] fused wqkv output!
     float*      d_q_         = nullptr;
     float*      d_k_         = nullptr;
     float*      d_v_         = nullptr;
@@ -122,18 +125,20 @@ private:
     float*      d_sel_hid_   = nullptr;
     block_q8_1* d_q8_        = nullptr;
 
-    static constexpr int TOPK_BLOCKS = 256;
+    static constexpr int TOPK_BLOCKS = 512;
     float*   d_tk_part_vals_ = nullptr;
     int32_t* d_tk_part_ids_  = nullptr;
     float*   d_tk_vals_      = nullptr;
     int32_t* d_tk_ids_       = nullptr;
 
     // GPU parameters & outputs for 100% graphed propose + inject
+    static constexpr int INJECT_RING = 1024;
+    int      inject_slot_    = 0;
     float*   d_mask_embd_    = nullptr; // [D]
     int32_t* d_df_params_    = nullptr; // [4] = {pos, valid_ctx_len, anchor_token, inject_pos}
     float*   d_min_conf_     = nullptr; // [1]
     int32_t* d_draft_out_    = nullptr; // [9] = {cur_k, anchor, d0..d6}
-    int32_t* h_df_params_pin_= nullptr; // [4]
+    int32_t* h_df_params_pin_= nullptr; // [4 + INJECT_RING]
     float*   h_min_conf_pin_ = nullptr; // [1]
     int32_t* h_draft_out_pin_= nullptr; // [9]
 

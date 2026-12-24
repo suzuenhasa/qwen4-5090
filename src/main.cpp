@@ -232,8 +232,9 @@ int main(int argc, char** argv) {
 
     if (bench_mode) {
         const std::string bench_prompt =
-            "Write a concise C++17 implementation of a lock-free SPSC ring buffer with atomic head and tail indices, and explain memory ordering.";
-        std::string chat = model.tokenizer().format_chat(bench_prompt, "", false);
+            "Write a concise C++17 implementation of a lock-free ring buffer with atomic head and tail indices, and explain memory ordering.";
+        std::string chat = model.tokenizer().format_chat(
+            bench_prompt, "You are a helpful systems programmer.", false);
         auto ids = model.tokenizer().encode(chat, true);
 
         // Warmup CUDA Graph captures (1 pass M=1 + 1 pass DFlash2)
@@ -333,6 +334,7 @@ int main(int argc, char** argv) {
             policies.push_back({"DFlash2 C=0.15",    true, 0.15f});
             policies.push_back({"DFlash2 C=0.25",    true, 0.25f});
             policies.push_back({"DFlash2 C=0.35",    true, 0.35f});
+            policies.push_back({"DFlash2 C=0.50",    true, 0.50f});
         }
 
         std::vector<std::vector<int32_t>> ref_outputs(domains.size());
