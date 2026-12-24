@@ -1,0 +1,6 @@
+build/
+qwen4-cuda
+*.gguf
+*.bin
+*.log
+*.o
