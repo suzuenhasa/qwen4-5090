@@ -1,114 +1,122 @@
 # qwen4-5090
 
-Standalone zero-Python CUDA C++17 inference engine for **Qwen4-35B-A3B** (57B total parameters including the 20B n-gram Engram table and 2B DFlash2 drafter), designed for single-GPU pure-VRAM execution on the NVIDIA RTX 5090 (Blackwell `sm_120`, 32 GB GDDR7, 170 SMs, 1,792 GB/s).
+Standalone zero-Python CUDA C++17 inference engine for **Qwen4-35B-A3B** (57B total parameters including the 20B n-gram Engram table and 2B DFlash2 drafter), designed for single-GPU pure-VRAM execution on the NVIDIA RTX 5090 (Blackwell `sm_120a`, 32 GB GDDR7, 170 SMs, 1,792 GB/s).
 
-Unlike [qwen4-cuda](https://github.com/suzuenhasa/qwen4-cuda), which was built around expert caching and CPU/GPU co-execution for 8 GB cards, `qwen4-5090` keeps all 10,240 MoE experts, the full 10.7 GiB Engram table, the dense trunk, and the 5-layer DFlash2 speculative drafter permanently resident in VRAM. There is no expert cache, no PCIe expert streaming, and no host work inside the token loop.
+Unlike [qwen4-cuda](https://github.com/suzuenhasa/qwen4-cuda), which was built around expert caching and CPU/GPU co-execution for 8 GB GPUs, `qwen4-5090` keeps all 10,240 MoE experts, the full 10.7 GiB Engram table, the dense trunk, and the 5-layer DFlash2 speculative drafter permanently resident in VRAM. There is no expert cache, no PCIe expert streaming, and no host compute inside the token loop.
+
+It supports two execution modes on Blackwell:
+- **Exact GGUF (default)**: Runs the GGUF weights directly using Structure-of-Arrays (SOA) CUDA kernels with no requantization.
+- **Blackwell `--super` (`sm_120a` Tensor Cores)**: Converts weights at load time into native Blackwell `NVFP4` (`e2m1` with block-16 `ue4m3` scales) for routed MoE experts and `MX` (`W8A8` `e4m3` for routers and hyper-connections, `W4A8` `e2m1 x e4m3` for dense projections and LMHead) with 8-bit FP8 activations and `M=1..16` batch support.
 
 ![Qwen4-35B-A3B RTX 5090 Benchmarks](qwen4_5090_benchmarks.png)
 
-## Benchmark Summary (RTX 5090 32 GB, Native Linux)
+## Benchmark Summary (RTX 5090 32 GB, Single-Stream `B=1`, Native Linux)
 
-Measured on the same NVIDIA RTX 5090 (32 GB GDDR7, `sm_120`, CUDA 12.9) and Intel Xeon Gold 6530 host against `qwen4-cuda v16`. Every `qwen4-5090` speculative result below matched the single-token (`M=1`) reference at **96/96 exact greedy parity** on the warm prompt and **384/384 exact greedy parity** across the 4-domain unseen suite.
+All rows below were measured on the same NVIDIA RTX 5090 (32 GB GDDR7, `sm_120a`, power/vBIOS-capped at 2,490 MHz core / 13,801 MHz memory; stock 2,850+ MHz cards run roughly 9–10% faster). All 10,240 MoE experts, the full 10.7 GiB Engram table, and DFlash2 were resident in VRAM. Every speculative run matched its own `M=1` greedy reference token-for-token.
 
-### 2-Bit (`UD-IQ2_XS`, 23.70 GiB VRAM)
+### 4-Workload Coding & Agent Suite (`--bench-suite`, max 256 tok/task, warmed steady-state)
 
-| Workload | qwen4-cuda v16 | qwen4-5090 | Speedup | Exact Greedy Parity |
-| :--- | ---: | ---: | ---: | :---: |
-| Prefill (51 tok) | — | **1,645.9 tok/s** | — | — |
-| Decode `M=1` (no speculation) | 210.72 tok/s | **377.51 tok/s** | 1.79x | Reference |
-| Warm `DFlash2` (`C=0.50`) | 528.89 tok/s | **800.70 tok/s** | 1.51x | 96 / 96 |
-| Unseen 4-Domain Aggregate (`C=0.35`) | 342.41 tok/s | **589.27 tok/s** | 1.72x | 384 / 384 |
-| Unseen 4-Domain Peak (`Unseen-GWAS`, `C=0.50`) | 459.60 tok/s | **689.07 tok/s** | 1.50x | 96 / 96 |
+| Configuration | VRAM | C++17 RingBuf | Python LRU-TTL | Code Refactor | JSON Rewrite | 4-Task Aggregate | Greedy Parity |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `UD-IQ4_XS` Exact GGUF (`M=1` Ref) | 30.71 GiB | 333.56 | 333.22 | 324.32 | 321.52 | 327.96 tok/s | Reference |
+| `UD-IQ4_XS` Exact GGUF (`DFlash2`) | 30.71 GiB | 622.85 | 926.27 | 912.96 | 1,130.74 | 847.17 tok/s | 936 / 936 |
+| `UD-IQ2_XS` Exact GGUF (`DFlash2`) | 23.73 GiB | 694.36 | 983.92 | 1,031.30 | 1,125.48 | 915.51 tok/s | 912 / 912 |
+| `UD-IQ4_XS --super` (`DFlash2`) | 30.80 GiB | **911.43** | 985.95 | 1,085.23 | 1,248.40 | **1,038.17 tok/s** | 994 / 994 |
+| `UD-IQ4_XS --super --dflash-w4a8` | 30.80 GiB | 845.10 | 963.42 | 1,119.98 | 1,252.40 | 1,016.70 tok/s | 994 / 994 |
+| `UD-IQ2_XS --super --nvfp4-keep-gu --dflash-w4a8` | 25.52 GiB | 678.87 | **1,122.21** | **1,212.82** | **1,309.47** | 993.95 tok/s | 928 / 928 |
 
-### 4-Bit (`UD-IQ4_XS`, 30.68 GiB VRAM)
+### General & Unseen 4-Domain Benchmarks (`M=1`, 4-Domain Unseen `C=0.35`, Warm C++17)
 
-| Workload | qwen4-cuda v16 | qwen4-5090 | Speedup | Exact Greedy Parity |
-| :--- | ---: | ---: | ---: | :---: |
-| Prefill (51 tok) | — | **1,626.1 tok/s** | — | — |
-| Decode `M=1` (no speculation) | 197.07 tok/s | **361.74 tok/s** | 1.84x | Reference |
-| Warm `DFlash2` (`C=0.50`) | 419.92 tok/s | **754.82 tok/s** | 1.80x | 96 / 96 |
-| Unseen 4-Domain Aggregate (`C=0.25`) | 293.84 tok/s | **579.43 tok/s** | 1.97x | 384 / 384 |
-| Unseen 4-Domain Peak (`Unseen-OCP`, `C=0.25`) | 355.60 tok/s | **675.63 tok/s** | 1.90x | 96 / 96 |
+| Configuration | `M=1` Decode | Warm C++17 (`96 tok`) | Unseen 4-Domain Agg | Unseen Peak (GWAS) | Parity |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `UD-IQ4_XS` Exact GGUF | 340.17 tok/s | 716.60 tok/s | 541.82 tok/s | 550.42 tok/s | 384 / 384 |
+| `UD-IQ2_XS` Exact GGUF | 353.25 tok/s | 731.56 tok/s | 548.73 tok/s | 640.14 tok/s | 384 / 384 |
+| `UD-IQ4_XS --super` | 357.03 tok/s | 825.31 tok/s | 624.32 tok/s | **744.70 tok/s** | 384 / 384 |
+| `UD-IQ2_XS --super --nvfp4-keep-gu --dflash-w4a8` | **359.84 tok/s** | **835.41 tok/s** | **667.88 tok/s** | 723.62 tok/s | 384 / 384 |
 
-Full confidence-cutoff sweeps, per-domain unseen breakdowns, hardware bandwidth roofs, and sample outputs are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Prefill (`51 tok`, `M=16` chunking in `--super`): **2,296.7 tok/s** (`UD-IQ4_XS --super`) and **2,381.5 tok/s** (`UD-IQ2_XS --super --nvfp4-keep-gu --dflash-w4a8`).
 
-## What Changed for RTX 5090
+Full confidence-cutoff sweeps, per-domain unseen breakdowns, stock-clock RTX 5090 comparison against `qwen4-cuda v16`, hardware bandwidth roofs, and sample outputs are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-1. **Zero-Offload Pure-VRAM Layout**: All 10,240 routed MoE experts, the 10.7 GiB `IQ4_NL` Engram table, and the 230 MiB DFlash2 drafter live in VRAM. Token embedding lookup, n-gram Engram hashing, and DFlash2 verification run entirely on the GPU inside captured CUDA Graphs.
-2. **Zero-Extra-VRAM SOA Weight Repacking**: At load time, `Q8_0`, `Q6_K`, interleaved hyper-connection (`hc_*_up`), and routed MoE experts (`IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ4_XS`) are repacked in place on the host into Structure-of-Arrays layouts so every warp issues aligned coalesced loads without increasing VRAM footprint.
-3. **170-SM Kernel Redesign & Blackwell `sm_120` PTX**:
-   - Fused SOA `Q6_K` `LMHead + Argmax` (510 CTAs = 3.00 waves across 170 SMs, `X` pinned in shared memory, PTX `lop3.b32` bit-packing, zero logits writeback) reaches **1,654 GB/s** (`252 us` for 417 MB, 92.3% of the 1,792 GB/s GDDR7 peak).
-   - Queue-buffered SOA `Q6_K` `LMHead + Top-16` for DFlash2 avoids per-iteration warp synchronization and keeps shared memory under 24 KB per CTA.
-   - 257-CTA `LDG.256` (`ld.global.nc.v8.f32`) fused MoE router computes the 256-expert router GEMM, softmax, top-8 selection, deterministic warp-ballot group deduplication, and the shared-expert scalar gate in a single kernel.
-   - Blackwell `LDG.256` (`ld.global.nc.L1::no_allocate.v8.u32`) zero-loop `hc_down`, 256-CTA Split-C `hc_up` for `M=1` (bit-exact with the L2-broadcast `M>=2` kernel), and Programmatic Dependent Launch (`griddepcontrol`) across trunk graph nodes.
-   - Direct L1 `__ldg` reads for `IQ2_XS` / `IQ2_S` / `IQ3_XXS` codebooks in SOA MoE kernels, avoiding per-CTA shared-memory copies and 64-bit shared-memory bank conflicts.
-4. **Zero-Copy Speculative State & Split-K DFlash2**:
+## Architecture & Optimizations
+
+1. **Zero-Offload Pure-VRAM Execution**: All 10,240 routed MoE experts, the 10.7 GiB `IQ4_NL` Engram table, and the 230 MiB DFlash2 drafter live in VRAM. Token embedding lookup, n-gram Engram hashing, and speculative verification run inside captured multi-stream CUDA Graphs.
+2. **Blackwell `sm_120a` Mixed-Precision Super-Hybrid (`--super`)**:
+   - **Routed MoE (`NVFP4` `m16n8k64` `e2m1` + block-16 `ue4m3`)**: Decodes 4-bit weights inside Blackwell Tensor Cores with fused `Gate+Up+SiLU+NVFP4` quantization (zero intermediate FP32 round-trip) and block-16 float scales that preserve DFlash2 acceptance (`5.39 tok/step` average across the coding suite). With `--nvfp4-keep-gu`, `UD-IQ2_XS` keeps exact 2-bit `IQ2_XS` Gate+Up and uses `NVFP4` for MoE Down, trimming VRAM to 25.52 GiB.
+   - **Hyper-Connections & MoE Router (`MX W8A8` `m16n8k32` `e4m3 x e4m3`)**: 2-stage zero-barrier Split-K=16 HC Down + interleaved HC Up with fused `RMSNorm -> MXFP8` and inline `NVFP4`/`Q8_1` outputs; 2-stage zero-barrier `W8A8` MoE Router with `128 + M` zero-spill CTAs, parallel 8-warp softmax/top-8, and warp-ballot LPT deduplication (with automatic `nt >= 9` group splitting for `M=9..16`).
+   - **Dense Projections & LMHead (`MX W4A8` `m16n8k32` `e2m1 x e4m3`)**: 8-bit FP8 activations for DeltaNet, full attention, shared experts, and a 510-CTA fused `W4A8 LMHead + Argmax` reading 270 MB once for up to 16 tokens in **168 us** (**1,609 GB/s**, 99.3% of the 2,490 MHz card's measured GDDR7 wire roof).
+   - **Optional `W4A8` DFlash2 Drafter (`--dflash-w4a8`)**: Packs the 5-layer drafter's projections into `W4A8` (`Split-K=6` `w_down` reduced inside dynamic conv) for lower propose latency with zero effect on trunk weights or greedy parity.
+3. **Zero-Extra-VRAM Exact GGUF SOA Kernels**: In default exact mode, `Q8_0`, `Q6_K`, interleaved `hc_*_up`, and 3D routed MoE tensors (`IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ4_XS`) are repacked in place into Structure-of-Arrays layouts for coalesced loads, paired with fused 510-CTA SOA `Q6_K LMHead + Argmax` (**1,654 GB/s** on stock-clock 5090), Mega-GDN (fusing Conv1d + DeltaNet recurrence + gated RMSNorm across 30 layers), and Programmatic Dependent Launch (`griddepcontrol`).
+4. **Zero-Copy Speculative State & Async DFlash2 Overlap**:
    - Double-buffered ping-pong Gated DeltaNet recurrent states eliminate the 62.9 MB state snapshot copy on every speculative verification step.
-   - Fused `[wq; wk; wv]` projection, 8-warp Split-KV attention, and Split-K `Q4_K` `mma.sync.aligned.m16n8k32` (`sk=4` for `w_down`, `sk=5` for `fc_w`) with fused Split-K reduction inside the following RMSNorm/Conv kernel.
+   - `DFlash2::emit_inject_ops` fires asynchronously on a dedicated stream right after the final tap (Layer 36), hiding context injection behind Layers 36–39 and the trunk LMHead.
+   - `MAX_BATCH=16` (`NT=1/2` register-tiled MMA) boosts prefill to **2,297–2,382 tok/s** and enables optional 2-block chained DFlash2 (`--chain`) and two-tier n-gram Prompt Lookup Drafting (`--pld`).
 
 ## Build
 
-Requires `g++` (C++17) and CUDA Toolkit (`nvcc`). Defaults to `-arch=sm_120` for RTX 5090; portable fallbacks are compiled automatically for older architectures (`sm_75` through `sm_90`).
+Requires `g++` (C++17) and CUDA Toolkit (`nvcc` 12.8+ for `sm_120a` NVFP4/MX PTX). Defaults to `-gencode arch=compute_120a,code=sm_120a`; portable fallbacks compile cleanly for older architectures (`sm_75` through `sm_90`).
 
 ```bash
-# RTX 5090 (Blackwell sm_120, default)
+# RTX 5090 (Blackwell sm_120a, default)
 make -j$(nproc) all
 
-# Build and run the 60-test CUDA kernel verification suite
-make -j$(nproc) test
+# Build and run all CUDA kernel test suites (66 core + 9 NVFP4 + 16 MX tests)
+make -j$(nproc) unit_test test_nvfp4 test_mx
+./build/unit_test && ./build/test_nvfp4 && ./build/test_mx
 
 # Other GPUs (for example RTX 4090 / RTX 2070)
 make -j$(nproc) ARCH=-arch=sm_89 all
-make -j$(nproc) ARCH=-arch=sm_75 test
+make -j$(nproc) ARCH=-arch=sm_75 unit_test && ./build/unit_test
 ```
 
 ## Usage
 
-### Single Prompt
+### Single Prompt (Recommended Blackwell `--super` Modes)
 
 ```bash
+# 4-bit UD-IQ4_XS --super (30.8 GiB VRAM, highest aggregate throughput & quality)
+./qwen4-5090 \
+  --model Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --dflash Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
+  --super \
+  --prompt "Write a lock-free SPSC ring buffer in C++17." \
+  --max-tokens 256
+
+# 2-bit UD-IQ2_XS --super hybrid (25.5 GiB VRAM, leaves ~6 GiB free for long context)
 ./qwen4-5090 \
   --model Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf \
   --dflash Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
-  --dflash-conf 0.35 \
-  --prompt "Write a lock-free SPSC ring buffer in C++17." \
+  --super --nvfp4-keep-gu --dflash-w4a8 \
+  --prompt "Write a clean Python LRUTTLCache class." \
   --max-tokens 256
 ```
 
-Shard 2 (`-00002-of-00002.gguf`, containing the Engram table) is auto-detected from the shard 1 path or can be passed explicitly with `--engram <path>`.
+Omit `--super` to run in 100% exact GGUF mode. Shard 2 (`-00002-of-00002.gguf`, containing the Engram table) is auto-detected from the shard 1 path or can be passed explicitly with `--engram <path>`.
 
-### Interactive Chat
-
-```bash
-./qwen4-5090 \
-  --model Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --dflash Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
-  --chat
-```
-
-### OpenAI-Compatible HTTP Server
+### Interactive Chat & OpenAI-Compatible HTTP Server
 
 ```bash
-./qwen4-5090 \
-  --model Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --dflash Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
-  --serve 8080
+./qwen4-5090 --model <shard1.gguf> --dflash <dflash2.gguf> --super --chat
+./qwen4-5090 --model <shard1.gguf> --dflash <dflash2.gguf> --super --serve 8080
 ```
 
 ### Benchmarks & Parity Checks
 
 ```bash
+# 4-workload coding & agent suite (C++17 / Python / Code Refactor / JSON Rewrite + exact parity)
+./qwen4-5090 --model <shard1.gguf> --dflash <dflash2.gguf> --super --bench-suite --max-tokens 256
+
 # Warm M=1 vs DFlash2 confidence sweep (96/96 exact greedy check)
-./qwen4-5090 --model <shard1.gguf> --dflash <dflash2.gguf> --bench --max-ctx 8192 --max-tokens 96
+./qwen4-5090 --model <shard1.gguf> --dflash <dflash2.gguf> --super --bench --max-ctx 8192 --max-tokens 96
 
 # 4-domain unseen-prompt suite (384/384 exact greedy check)
-./qwen4-5090 --model <shard1.gguf> --dflash <dflash2.gguf> --bench-unseen --max-ctx 4096 --max-tokens 96
+./qwen4-5090 --model <shard1.gguf> --dflash <dflash2.gguf> --super --bench-unseen --max-ctx 4096 --max-tokens 96
 ```
 
 ## Verification
 
-- **Unit tests**: 60/60 passed, 0 failed, 0 compiler warnings on both RTX 5090 (`sm_120`) and RTX 2070 (`sm_75`).
-- **End-to-end parity**: 96/96 exact greedy token match on the warm benchmark across all 6 DFlash2 policies and 384/384 exact greedy token match across all 5 unseen-prompt policies for both `UD-IQ2_XS` and `UD-IQ4_XS`.
+- **Unit tests**: 91/91 passed on RTX 5090 (`sm_120a`: 66 core + 9 NVFP4 + 16 MX including `M=13` `NT=2` bit-exact checks at `0.000000e+00`) and 64/64 portable tests passed on RTX 2070 (`sm_75`), with 0 compiler warnings on both architectures.
+- **End-to-end parity**: 100% exact greedy token match against the single-token (`M=1`) reference across every speculative configuration (`994/994` and `928/928` on `--bench-suite`, `96/96` on `--bench`, and `384/384` on `--bench-unseen`).
 
 ## License
 

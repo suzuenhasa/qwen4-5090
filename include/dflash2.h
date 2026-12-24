@@ -1,6 +1,8 @@
 #pragma once
 #include "gguf.h"
 #include "kernels.cuh"
+#include "nvfp4_kernels.cuh"
+#include "mx_kernels.cuh"
 #include <vector>
 #include <string>
 #include <cstdint>
@@ -47,6 +49,12 @@ struct DFlash2LayerWeights {
     DeviceTensor attn_conv_proj;
     DeviceTensor ffn_conv_base;
     DeviceTensor ffn_conv_proj;
+
+    // Optional Blackwell sm_120a W4A8 Tensor-Core weights for DFlash2 (2.5x faster propose, 0% Trunk parity impact!)
+    MXW4Tensor mx_wqkv;
+    MXW4Tensor mx_wo;
+    MXW4Tensor mx_ffn_gu;
+    MXW4Tensor mx_w_down;
 };
 
 // Pure-VRAM RTX 5090 DFlash2 Drafter:
@@ -61,7 +69,8 @@ public:
 
     bool load(const std::string& gguf_path,
               const DeviceTensor& target_tok_embd_gpu,
-              int target_vocab_size);
+              int target_vocab_size,
+              bool use_w4a8 = false);
 
     void reset();
 
@@ -74,8 +83,8 @@ public:
                 cudaStream_t stream, cudaStream_t aux_stream = nullptr);
 
     // 100% GPU propose + GPU Candidate Selector Walk!
-    // Writes verify_toks[0..cur_k] directly into d_verify_toks_out on GPU AND downloads tiny 36-byte
-    // [cur_k, anchor, draft_0..draft_6] to host so host launches exact forward_trunk graph M=cur_k+1!
+    // Writes verify_toks[0..cur_k] directly into d_verify_toks_out on GPU AND downloads tiny 40-byte
+    // [cur_k, anchor, draft_0..draft_6, cum_conf_bits] to host so host launches exact forward_trunk graph!
     void propose(int32_t anchor_token,
                  int pos,
                  int n_draft,
@@ -83,10 +92,24 @@ public:
                  const DeviceTensor& target_output_w,
                  const DeviceTensor& target_tok_embd_gpu,
                  float* d_shared_logits,
-                 int32_t* d_verify_toks_out, // [8] on GPU: [anchor, d0..d_{cur_k-1}]
+                 int32_t* d_verify_toks_out, // optional [8] on GPU: [anchor, d0..d_{cur_k-1}]
                  std::vector<int32_t>& out_draft_tokens,
                  cudaStream_t stream,
-                 cudaStream_t aux_stream = nullptr);
+                 cudaStream_t aux_stream = nullptr,
+                 const NVFP4Tensor* nvfp4_output_w = nullptr,
+                 const NVFP4Act* nvfp4_act = nullptr,
+                 const MXW4Tensor* mx_output_w = nullptr,
+                 const MXFP8Act* mx_act = nullptr,
+                 float* out_cum_conf = nullptr,
+                 int valid_ctx_override = -1,
+                 bool write_prov_kv = false);
+
+    // Emit inject ops directly onto `stream` (for overlapping inside Trunk CUDA Graph right after last tap layer!)
+    void emit_inject_ops(const float* d_target_feats, const int32_t* d_pos_ptr,
+                         int n_tokens, cudaStream_t stream, cudaStream_t aux_stream = nullptr);
+
+    void set_valid_ctx_len(int n) { valid_ctx_len_ = n; }
+    int  last_tap_layer() const { return cfg_.target_layers.empty() ? -1 : cfg_.target_layers.back(); }
 
     const DFlash2Config& config() const { return cfg_; }
     size_t vram_bytes() const { return vram_bytes_; }
@@ -124,6 +147,9 @@ private:
     float*      d_up_        = nullptr;
     float*      d_sel_hid_   = nullptr;
     block_q8_1* d_q8_        = nullptr;
+    bool        use_w4a8_    = false;
+    MXFP8Act    d_mx_2k_;
+    MXFP8Act    d_mx_6k_;
 
     static constexpr int TOPK_BLOCKS = 512;
     float*   d_tk_part_vals_ = nullptr;
@@ -135,23 +161,19 @@ private:
     static constexpr int INJECT_RING = 1024;
     int      inject_slot_    = 0;
     float*   d_mask_embd_    = nullptr; // [D]
-    int32_t* d_df_params_    = nullptr; // [4] = {pos, valid_ctx_len, anchor_token, inject_pos}
+    int32_t* d_df_params_    = nullptr; // [5] = {pos, valid_ctx_len, anchor_token, write_prov_kv, inject_pos}
     float*   d_min_conf_     = nullptr; // [1]
-    int32_t* d_draft_out_    = nullptr; // [9] = {cur_k, anchor, d0..d6}
-    int32_t* h_df_params_pin_= nullptr; // [4 + INJECT_RING]
+    int32_t* d_draft_out_    = nullptr; // [10] = {cur_k, anchor, d0..d6, acc_cum_conf_bits}
+    int32_t* h_df_params_pin_= nullptr; // [5 + INJECT_RING]
     float*   h_min_conf_pin_ = nullptr; // [1]
-    int32_t* h_draft_out_pin_= nullptr; // [9]
+    int32_t* h_draft_out_pin_= nullptr; // [10]
 
     // Events for parallel fork/join inside CUDA Graph capture
     cudaEvent_t ev_fork_  = nullptr;
     cudaEvent_t ev_join_  = nullptr;
 
-    // Static CUDA Graphs
-    cudaGraphExec_t propose_graph_exec_  = nullptr;
-    int             graph_n_draft_       = -1;
-    float*          graph_logits_ptr_    = nullptr;
-    const void*     graph_out_w_ptr_     = nullptr;
-    const int32_t*  graph_vtoks_ptr_     = nullptr;
+    // Static CUDA Graphs (multi-entry propose map supports zero-thrash Block 1 + Block 2 chaining!)
+    std::unordered_map<uint64_t, cudaGraphExec_t> propose_graphs_;
     std::unordered_map<uint64_t, cudaGraphExec_t> inject_graphs_;
 
     std::vector<void*> gpu_allocs_;

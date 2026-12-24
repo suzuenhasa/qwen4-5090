@@ -1135,7 +1135,7 @@ static void test_wave2_fused_kernels(std::mt19937& rng) {
                 q4k::moe_gate_up_silu_f32(dgr1, M*KU, dng1, dxq, di1, D, INTER, 0, p.gu, p.gu, false);
                 q4k::moe_gate_up_silu_f32(dgr2, M*KU, dng2, dxq, di2, D, INTER, 0, p.gu, p.gu, true);
                 q4k::quantize_moe_inter_f32_to_q8_1(dgr1, M*KU, dng1, di1, diq1, M*KU, INTER, 0);
-                q4k::quantize_moe_inter_f32_to_q8_1(dgr2, M*KU, dng2, di2, diq2, M*KU, INTER, 0);
+                q4k::moe_gate_up_silu_q8_soa(dgr2, M*KU, dng2, dxq, diq2, D, INTER, 0, p.gu);
                 q4k::moe_down_part_from_q8(dgr1, M*KU, dng1, diq1, dp1, INTER, D, KU, 0, p.dn, false);
                 q4k::moe_down_part_from_q8(dgr2, M*KU, dng2, diq2, dp2, INTER, D, KU, 0, p.dn, true);
                 CUDA_CHECK(cudaDeviceSynchronize());
@@ -1147,7 +1147,7 @@ static void test_wave2_fused_kernels(std::mt19937& rng) {
                 CUDA_CHECK(cudaMemcpy(o2.data(), dp2, o2.size()*4, cudaMemcpyDeviceToHost));
                 char n1[96], n2[96];
                 std::snprintf(n1, sizeof(n1), "SOA MoE GateUp (%s M=5)", ggml_type_name(p.gu));
-                std::snprintf(n2, sizeof(n2), "SOA MoE Down   (%s M=5)", ggml_type_name(p.dn));
+                std::snprintf(n2, sizeof(n2), "Fused GateUp-Q8 + SOA Down (%s/%s M=5)", ggml_type_name(p.gu), ggml_type_name(p.dn));
                 check(n1, rel_l2(i2, i1), 1e-5f);
                 check(n2, rel_l2(o2, o1), 1e-5f);
 
@@ -1256,6 +1256,169 @@ static void test_wave2_fused_kernels(std::mt19937& rng) {
             }
             cudaFree(dw1); cudaFree(dw2); cudaFree(dlo); cudaFree(dxn);
             cudaFree(dcur1); cudaFree(dcur2); cudaFree(dq1); cudaFree(dq2);
+        }
+
+        // 5g. v2 Mega-GDN (gdn_mega_step_q8) vs 3 unfused kernels (M=1 in-place AND M=5 double-buffered + traces!)
+        for (int tm : {1, 5}) {
+            bool dbl = (tm > 1);
+            std::vector<float> h_qkvz((size_t)tm * 12288), h_ba((size_t)tm * 64);
+            std::vector<float> h_cw((size_t)8192 * 4), h_dt(32), h_a(32), h_norm(128);
+            std::vector<float> h_cs(3 * 8192), h_ss((size_t)32 * 128 * 128);
+            for (auto& v : h_qkvz) v = fdist(rng);
+            for (auto& v : h_ba)   v = fdist(rng);
+            for (auto& v : h_cw)   v = fdist(rng) * 0.25f;
+            for (auto& v : h_dt)   v = fdist(rng) * 0.5f;
+            for (auto& v : h_a)    v = -0.1f * (1.0f + std::fabs(fdist(rng)));
+            for (auto& v : h_norm) v = 0.5f + std::fabs(fdist(rng));
+            for (auto& v : h_cs)   v = fdist(rng) * 0.5f;
+            for (auto& v : h_ss)   v = fdist(rng) * 0.1f;
+
+            float *dqkvz, *dba, *dcw, *ddt, *da, *dnorm;
+            float *dcs1, *dcs2, *dcs_in, *dss1, *dss2, *dss_in;
+            float *dq_t, *dk_t, *dv_t, *db_t, *dg_t, *dout_t, *dy1, *dy2;
+            float *tr_pre1, *tr_pre2, *tr_k1, *tr_k2, *tr_v1, *tr_v2, *tr_g1, *tr_g2, *tr_b1, *tr_b2;
+            block_q8_1 *dq8_1, *dq8_2;
+            CUDA_CHECK(cudaMalloc(&dqkvz, h_qkvz.size()*4)); CUDA_CHECK(cudaMemcpy(dqkvz, h_qkvz.data(), h_qkvz.size()*4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMalloc(&dba, h_ba.size()*4));     CUDA_CHECK(cudaMemcpy(dba, h_ba.data(), h_ba.size()*4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMalloc(&dcw, h_cw.size()*4));     CUDA_CHECK(cudaMemcpy(dcw, h_cw.data(), h_cw.size()*4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMalloc(&ddt, h_dt.size()*4));     CUDA_CHECK(cudaMemcpy(ddt, h_dt.data(), h_dt.size()*4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMalloc(&da, h_a.size()*4));       CUDA_CHECK(cudaMemcpy(da, h_a.data(), h_a.size()*4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMalloc(&dnorm, h_norm.size()*4)); CUDA_CHECK(cudaMemcpy(dnorm, h_norm.data(), h_norm.size()*4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMalloc(&dcs1, h_cs.size()*4));    CUDA_CHECK(cudaMemcpy(dcs1, h_cs.data(), h_cs.size()*4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMalloc(&dcs2, h_cs.size()*4));    CUDA_CHECK(cudaMemcpy(dcs2, h_cs.data(), h_cs.size()*4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMalloc(&dcs_in, h_cs.size()*4));  CUDA_CHECK(cudaMemcpy(dcs_in, h_cs.data(), h_cs.size()*4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMalloc(&dss1, h_ss.size()*4));    CUDA_CHECK(cudaMemcpy(dss1, h_ss.data(), h_ss.size()*4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMalloc(&dss2, h_ss.size()*4));    CUDA_CHECK(cudaMemcpy(dss2, h_ss.data(), h_ss.size()*4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMalloc(&dss_in, h_ss.size()*4));  CUDA_CHECK(cudaMemcpy(dss_in, h_ss.data(), h_ss.size()*4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMalloc(&dq_t, tm*2048*4)); CUDA_CHECK(cudaMalloc(&dk_t, tm*2048*4)); CUDA_CHECK(cudaMalloc(&dv_t, tm*4096*4));
+            CUDA_CHECK(cudaMalloc(&db_t, tm*32*4));   CUDA_CHECK(cudaMalloc(&dg_t, tm*32*4));   CUDA_CHECK(cudaMalloc(&dout_t, tm*4096*4));
+            CUDA_CHECK(cudaMalloc(&dy1, tm*4096*4));  CUDA_CHECK(cudaMalloc(&dy2, tm*4096*4));
+            CUDA_CHECK(cudaMalloc(&dq8_1, tm*128*sizeof(block_q8_1))); CUDA_CHECK(cudaMalloc(&dq8_2, tm*128*sizeof(block_q8_1)));
+            CUDA_CHECK(cudaMalloc(&tr_pre1, tm*8192*4)); CUDA_CHECK(cudaMalloc(&tr_pre2, tm*8192*4));
+            CUDA_CHECK(cudaMalloc(&tr_k1, tm*2048*4));   CUDA_CHECK(cudaMalloc(&tr_k2, tm*2048*4));
+            CUDA_CHECK(cudaMalloc(&tr_v1, tm*4096*4));   CUDA_CHECK(cudaMalloc(&tr_v2, tm*4096*4));
+            CUDA_CHECK(cudaMalloc(&tr_g1, tm*32*4));     CUDA_CHECK(cudaMalloc(&tr_g2, tm*32*4));
+            CUDA_CHECK(cudaMalloc(&tr_b1, tm*32*4));     CUDA_CHECK(cudaMalloc(&tr_b2, tm*32*4));
+
+            q4k::gdn_conv1d_prep_qk_bg(dqkvz, dba, dcw, ddt, da, dcs1, dq_t, dk_t, dv_t, db_t, dg_t,
+                                       tr_pre1, nullptr, tr_k1, tr_v1, tr_g1, tr_b1, tm, 1e-6f, 0, dbl ? dcs_in : nullptr);
+            q4k::gdn_recurrent_step_v(dq_t, dk_t, dv_t, dg_t, db_t, dss1, dout_t, tm, 0, dbl ? dss_in : nullptr);
+            q4k::gdn_norm_gated_q8(dout_t, dnorm, dqkvz, 12288, dy1, dq8_1, tm, 1e-6f, 0);
+
+            q4k::gdn_mega_step_q8(dqkvz, dba, dcw, ddt, da, dnorm,
+                                  dcs2, dbl ? dcs_in : nullptr, dss2, dbl ? dss_in : nullptr,
+                                  dy2, dq8_2, tr_pre2, nullptr, tr_k2, tr_v2, tr_g2, tr_b2, tm, 1e-6f, 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> y1(tm*4096), y2(tm*4096), cs1(h_cs.size()), cs2(h_cs.size()), ss1(h_ss.size()), ss2(h_ss.size());
+            std::vector<float> tk1(tm*2048), tk2(tm*2048), tv1(tm*4096), tv2(tm*4096);
+            CUDA_CHECK(cudaMemcpy(y1.data(), dy1, y1.size()*4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(y2.data(), dy2, y2.size()*4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(cs1.data(), dcs1, cs1.size()*4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(cs2.data(), dcs2, cs2.size()*4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(ss1.data(), dss1, ss1.size()*4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(ss2.data(), dss2, ss2.size()*4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(tk1.data(), tr_k1, tk1.size()*4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(tk2.data(), tr_k2, tk2.size()*4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(tv1.data(), tr_v1, tv1.size()*4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(tv2.data(), tr_v2, tv2.size()*4, cudaMemcpyDeviceToHost));
+
+            char l1[96], l2[96];
+            std::snprintf(l1, sizeof(l1), "Mega-GDN out+state (%s M=%d)", dbl ? "dbl-buf" : "in-place", tm);
+            std::snprintf(l2, sizeof(l2), "Mega-GDN conv+traces (%s M=%d)", dbl ? "dbl-buf" : "in-place", tm);
+            check(l1, std::max(rel_l2(y2, y1), rel_l2(ss2, ss1)), 1e-6f);
+            check(l2, std::max({rel_l2(cs2, cs1), rel_l2(tk2, tk1), rel_l2(tv2, tv1)}), 1e-6f);
+
+            cudaFree(dqkvz); cudaFree(dba); cudaFree(dcw); cudaFree(ddt); cudaFree(da); cudaFree(dnorm);
+            cudaFree(dcs1); cudaFree(dcs2); cudaFree(dcs_in); cudaFree(dss1); cudaFree(dss2); cudaFree(dss_in);
+            cudaFree(dq_t); cudaFree(dk_t); cudaFree(dv_t); cudaFree(db_t); cudaFree(dg_t); cudaFree(dout_t);
+            cudaFree(dy1); cudaFree(dy2); cudaFree(dq8_1); cudaFree(dq8_2);
+            cudaFree(tr_pre1); cudaFree(tr_pre2); cudaFree(tr_k1); cudaFree(tr_k2);
+            cudaFree(tr_v1); cudaFree(tr_v2); cudaFree(tr_g1); cudaFree(tr_g2); cudaFree(tr_b1); cudaFree(tr_b2);
+        }
+
+        // 5h. v2 Cooperative 1-Wave 130-CTA Mega-HC (runs on >=130-SM GPUs like RTX 5090, skips cleanly on <130 SMs)
+        {
+            cudaDeviceProp prop{};
+            CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+            if (prop.cooperativeLaunch && prop.multiProcessorCount >= 130) {
+                for (int tm : {1, 5}) {
+                    const int HC = 4, D = 2048, LR = 256;
+                    std::vector<uint8_t> hwd, hwu;
+                    fill_random_quant(GGML_TYPE_Q8_0, hwd, LR + HC, HC * D, rng);
+                    fill_random_quant(GGML_TYPE_Q6_K, hwu, HC * D, LR, rng);
+                    // Repack W_down to SOA Q8_0 and W_up to Interleaved SOA Q6_K
+                    std::vector<uint8_t> hwd_soa(hwd.size()), hwu_soa(hwu.size());
+                    {
+                        const block_q8_0* sb = reinterpret_cast<const block_q8_0*>(hwd.data());
+                        int8_t* dqs = reinterpret_cast<int8_t*>(hwd_soa.data());
+                        uint16_t* dd = reinterpret_cast<uint16_t*>(hwd_soa.data() + (size_t)(LR + HC) * HC * D);
+                        size_t nb = (size_t)(LR + HC) * ((HC * D) >> 5);
+                        for (size_t i = 0; i < nb; ++i) { std::memcpy(dqs + i * 32, sb[i].qs, 32); dd[i] = sb[i].d; }
+                    }
+                    {
+                        const block_q6_K* sb = reinterpret_cast<const block_q6_K*>(hwu.data());
+                        size_t tot = (size_t)HC * D;
+                        uint8_t* ql = hwu_soa.data(); uint8_t* qh = ql + tot * 128;
+                        int8_t* sc = reinterpret_cast<int8_t*>(qh + tot * 64);
+                        uint16_t* dd = reinterpret_cast<uint16_t*>(sc + tot * 16);
+                        for (int d = 0; d < D; ++d)
+                            for (int c = 0; c < HC; ++c) {
+                                size_t si = (size_t)c * D + d, di = (size_t)d * HC + c;
+                                std::memcpy(ql + di * 128, sb[si].ql, 128);
+                                std::memcpy(qh + di * 64,  sb[si].qh, 64);
+                                std::memcpy(sc + di * 16,  sb[si].scales, 16);
+                                dd[di] = sb[si].d;
+                            }
+                    }
+                    std::vector<float> h_res((size_t)tm * HC * D), h_bo((size_t)tm * D), h_inj((size_t)tm * HC), h_g(HC * D);
+                    for (auto& v : h_res) v = fdist(rng);
+                    for (auto& v : h_bo)  v = fdist(rng);
+                    for (auto& v : h_inj) v = fdist(rng);
+                    for (auto& v : h_g)   v = 0.5f + std::fabs(fdist(rng));
+
+                    void *dwd, *dwu;
+                    float *dres1, *dres2, *dbo, *dg, *dxn1, *dxn2, *dlo1, *dlo2, *dinj1, *dinj2, *dcur1, *dcur2;
+                    block_q8_1 *dq1, *dq2;
+                    CUDA_CHECK(cudaMalloc(&dwd, hwd_soa.size())); CUDA_CHECK(cudaMemcpy(dwd, hwd_soa.data(), hwd_soa.size(), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMalloc(&dwu, hwu_soa.size())); CUDA_CHECK(cudaMemcpy(dwu, hwu_soa.data(), hwu_soa.size(), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMalloc(&dres1, h_res.size()*4)); CUDA_CHECK(cudaMemcpy(dres1, h_res.data(), h_res.size()*4, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMalloc(&dres2, h_res.size()*4)); CUDA_CHECK(cudaMemcpy(dres2, h_res.data(), h_res.size()*4, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMalloc(&dbo, h_bo.size()*4));    CUDA_CHECK(cudaMemcpy(dbo, h_bo.data(), h_bo.size()*4, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMalloc(&dg, h_g.size()*4));      CUDA_CHECK(cudaMemcpy(dg, h_g.data(), h_g.size()*4, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMalloc(&dxn1, h_res.size()*4));  CUDA_CHECK(cudaMalloc(&dxn2, h_res.size()*4));
+                    CUDA_CHECK(cudaMalloc(&dlo1, (size_t)tm*LR*4)); CUDA_CHECK(cudaMalloc(&dlo2, (size_t)tm*LR*4));
+                    CUDA_CHECK(cudaMalloc(&dinj1, h_inj.size()*4)); CUDA_CHECK(cudaMemcpy(dinj1, h_inj.data(), h_inj.size()*4, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMalloc(&dinj2, h_inj.size()*4)); CUDA_CHECK(cudaMemcpy(dinj2, h_inj.data(), h_inj.size()*4, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMalloc(&dcur1, (size_t)tm*D*4)); CUDA_CHECK(cudaMalloc(&dcur2, (size_t)tm*D*4));
+                    CUDA_CHECK(cudaMalloc(&dq1, (size_t)tm*256*sizeof(block_q8_1)));
+                    CUDA_CHECK(cudaMalloc(&dq2, (size_t)tm*256*sizeof(block_q8_1)));
+
+                    DeviceTensor Wd{dwd, GGML_TYPE_Q8_0, HC*D, LR+HC, 1, hwd_soa.size(), true, false};
+                    DeviceTensor Wu{dwu, GGML_TYPE_Q6_K, LR, HC*D, 1, hwu_soa.size(), true, true};
+                    // Ref: 3 unfused kernels (same buffer aliasing as qwen4_model!)
+                    q4k::hc_post_combine_rmsnorm_q8(dres1, dbo, dinj1, dg, dxn1, dq1, tm, HC, D, 1e-6f, 0);
+                    q4k::hc_down_silu_inject(Wd, dq1, dlo1, dinj1, tm, LR, HC, 0.25f, 0);
+                    q4k::hc_up_pre_gated_q8(Wu, dlo1, dxn1, dcur1, dq1, tm, HC, D, 0);
+                    // Got: 1 cooperative Mega-HC kernel!
+                    bool ran = q4k::mega_hc_mix_q8(dres2, dbo, dinj2, dg, dxn2, dq2, Wd, dlo2, dinj2, Wu, dcur2, dq2, tm, 0.25f, 1e-6f, 0);
+                    CUDA_CHECK(cudaDeviceSynchronize());
+
+                    std::vector<float> c1((size_t)tm*D), c2((size_t)tm*D), i1(h_inj.size()), i2(h_inj.size());
+                    CUDA_CHECK(cudaMemcpy(c1.data(), dcur1, c1.size()*4, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(c2.data(), dcur2, c2.size()*4, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(i1.data(), dinj1, i1.size()*4, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(i2.data(), dinj2, i2.size()*4, cudaMemcpyDeviceToHost));
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof(lbl), "Mega-HC 130-CTA Cooperative (M=%d)", tm);
+                    check(lbl, ran ? std::max(rel_l2(c2, c1), rel_l2(i2, i1)) : 1.0f, 1e-5f);
+
+                    cudaFree(dwd); cudaFree(dwu); cudaFree(dres1); cudaFree(dres2);
+                    cudaFree(dbo); cudaFree(dg); cudaFree(dxn1); cudaFree(dxn2);
+                    cudaFree(dlo1); cudaFree(dlo2); cudaFree(dinj1); cudaFree(dinj2);
+                    cudaFree(dcur1); cudaFree(dcur2); cudaFree(dq1); cudaFree(dq2);
+                }
+            }
         }
     }
 }

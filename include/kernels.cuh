@@ -52,6 +52,7 @@ struct ExpertGroupTask {
     float       weight[8];
     int32_t     inter_base;  // offset into inter_f32 [total_pairs, inter]
     uint8_t     slot_k[8];   // exact router rank [0..7] for deterministic atomic-free reduction
+    int32_t     exp_id;      // expert index [0..255] (used by Blackwell NVFP4 MoE!)
 };
 
 namespace q4k {
@@ -172,6 +173,24 @@ void hc_up_pre_gated_q8(
     int M, int hc, int D,
     cudaStream_t stream);
 
+// 1-Wave 130-CTA Cooperative Mega-HC: Fuses [Optional hc_post_combine_rmsnorm_q8] + hc_down_silu_inject + hc_up_pre_gated_q8!
+// Deletes 119 kernel launches/step on >=130-SM GPUs (RTX 5090 170 SMs); falls back cleanly on smaller GPUs!
+bool mega_hc_mix_q8(
+    float*              res_hc,         // [M, 4, 2048]
+    const float*        prev_block_out, // optional [M, 2048] (when non-null, runs Phase 0 post_combine+rmsnorm_q8!)
+    const float*        prev_inject,    // optional [M, 4]
+    const float*        gamma,          // optional [4, 2048] (when prev_block_out != nullptr)
+    float*              xn,             // [M, 4, 2048]
+    block_q8_1*         xn_q8,          // [M, 256]
+    const DeviceTensor& W_down,         // SOA Q8_0 [260, 8192]
+    float*              lo_f32,         // [M, 256]
+    float*              inject_out,     // [M, 4]
+    const DeviceTensor& W_up,           // Interleaved SOA Q6_K [8192, 256]
+    float*              cur_f32,        // [M, 2048]
+    block_q8_1*         cur_q8,         // [M, 64]
+    int M, float scale, float eps,
+    cudaStream_t stream);
+
 void rmsnorm_flat(const float* x, const float* gamma, float* out,
                   int M, int N, float eps, cudaStream_t stream);
 
@@ -257,6 +276,29 @@ void gdn_restore_replay_all_layers(
     const float* d_trace_b,          // [n_recr, max_batch, 32]
     int n_recr, int max_batch, int n_accept,
     cudaStream_t stream);
+
+// Fused Mega-GDN: Collapses gdn_conv1d_prep_qk_bg + gdn_recurrent_v + gdn_norm_gated_q8 into 1 kernel!
+// Deletes 60 launches/step + ALL intermediate Q/K/V/beta/gate/attn_out global R/W (0.000000e+00 bit-exact!)
+void gdn_mega_step_q8(
+    const float* qkvz,          // [M, 12288]
+    const float* ba,            // [M, 64]
+    const float* conv_w,        // [8192, 4]
+    const float* ssm_dt,        // [32]
+    const float* ssm_a,         // [32]
+    const float* ssm_norm,      // [128]
+    float*       conv_state,    // [3, 8192]
+    const float* conv_state_in, // optional double-buffer read
+    float*       ssm_state,     // [32, 128, 128]
+    const float* ssm_state_in,  // optional double-buffer read
+    float*       out_f32,       // optional [M, 4096]
+    block_q8_1*  out_q8,        // [M, 128]
+    float*       trace_qkv_pre, // optional replay traces
+    float*       trace_q,
+    float*       trace_k,
+    float*       trace_v,
+    float*       trace_g,
+    float*       trace_b,
+    int M, float eps, cudaStream_t stream);
 
 void gdn_norm_gated_q8(
     const float* attn_out,
@@ -360,6 +402,18 @@ void moe_gate_up_silu_f32(
     GGMLType               known_gate_type,
     GGMLType               known_up_type,
     bool                   is_soa = false);
+
+// Fused 32-row/CTA SOA MoE GateUp + SiLU + Inline Q8_1 (DELETES 40 quantize_moe_inter launches + 4x fewer x_q8 loads!)
+void moe_gate_up_silu_q8_soa(
+    const ExpertGroupTask* d_groups,
+    int                    max_groups,
+    const int32_t*         d_n_groups,
+    const block_q8_1*      x_q8,       // [M, K/32]
+    block_q8_1*            inter_q8,   // [total_pairs, inter/32]
+    int                    K,          // 2048
+    int                    inter,      // 512
+    cudaStream_t           stream,
+    GGMLType               known_type);
 
 // 170-SM Phase 2: 32 rows/CTA (512 CTAs at M=1 = 3.01 waves!), inline SMEM Q8_1 quant of inter_f32 -> atomic-free part_out!
 void moe_down_part_from_f32(

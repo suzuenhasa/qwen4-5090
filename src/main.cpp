@@ -20,15 +20,33 @@ static void print_usage(const char* prog) {
         "  --dflash <path>        Path to Qwen4-35B-A3B-DFlash2 GGUF (100%% GPU speculative drafter)\n"
         "  --dflash-conf <0..1>   Cumulative confidence cutoff (default: 0.25, 0=fixed K)\n"
         "  --draft-k <1..7>       Max draft tokens per step (default: 7)\n"
+        "  --pld                  Enable zero-cost 4-gram Prompt Lookup Drafting (100%% exact greedy!)\n"
+        "  --pld-k <1..15>        Max PLD draft tokens per step (default: 15 in --super/--mx, 7 otherwise)\n"
+        "  --chain                Enable adaptive 2-block chained DFlash2 (M<=15 verify in 1 pass under --super/--mx)\n"
+        "  --chain-conf <0..1>    Block-1 cumulative confidence threshold to trigger Block 2 (default: 0.30)\n"
         "  --no-dflash            Disable DFlash2 speculative decoding (M=1 reference)\n"
         "  --no-engram            Disable Engram n-gram lookup\n"
         "  --no-vram-engram       Keep 10.7 GiB Engram table on host mmap instead of VRAM\n"
+        "  --engram-host          Keep 10.7 GiB Engram in zero-copy PCIe pinned host RAM (0 CPU work, saves 10.7 GiB VRAM)\n"
+        "  --nvfp4                Enable Blackwell sm_120a native NVFP4 Tensor Cores (auto --engram-host when needed)\n"
+        "  --nvfp4-keep-gu        Hybrid NVFP4: keep 2-bit IQ2 MoE Gate+Up, use NVFP4 for Down + Dense + HC + LMHead\n"
+        "  --nvfp4-keep-hc        Keep Hyper-Connections in exact Q8_0/Q6_K under --nvfp4\n"
+        "  --nvfp4-keep-lmhead    Keep LMHead in exact Q6_K under --nvfp4\n"
+        "  --mx                   Enable Blackwell sm_120a native MX W4A8+W8A8 Tensor Cores (8-bit FP8 acts!)\n"
+        "  --mx-keep-gu           Hybrid MX: keep exact 2-bit IQ2 MoE Gate+Up, use MX for Down+Dense+HC+Router+LMHead\n"
+        "  --mx-keep-hc           Keep Hyper-Connections in exact Q8_0/Q6_K under --mx\n"
+        "  --mx-keep-dense        Keep Dense Attn/GDN/Shexp in exact GGUF under --mx\n"
+        "  --mx-keep-router       Keep MoE Router in exact F32 under --mx\n"
+        "  --mx-keep-lmhead       Keep LMHead in exact Q6_K under --mx\n"
+        "  --dflash-mx            Use W4A8 LMHead inside DFlash2 drafter even with exact Q6_K Trunk LMHead\n"
+        "  --fp16-router          Convert MoE router weights F32->FP16 (2x less router traffic)\n"
         "  --prompt <text>        Run single prompt completion\n"
         "  --raw                  Do not wrap prompt in ChatML template\n"
         "  --think                Enable <think> reasoning mode\n"
         "  --chat                 Interactive multi-turn CLI chat\n"
         "  --serve <port>         Run OpenAI-compatible HTTP server (/v1/chat/completions)\n"
         "  --bench                Run RTX 5090 warm benchmark suite (M=1 vs DFlash2 conf sweep + parity)\n"
+        "  --bench-suite          Run warmed 4-workload suite (C++17 / Python / Code Refactor / JSON Rewrite + parity)\n"
         "  --bench-unseen         Run 4-domain unseen-prompt benchmark + 384/384 exact greedy check\n"
         "  --max-tokens <N>       Max generated tokens (default: 128)\n"
         "  --max-ctx <N>          Max context length (default: 8192)\n"
@@ -55,8 +73,11 @@ static void print_stats(const GenerateStats& st, const char* label) {
     if (st.spec_steps > 0) {
         double mean_acc = 1.0 + (double)st.spec_accepted / (double)st.spec_steps;
         double acc_pct  = st.spec_drafted > 0 ? (100.0 * st.spec_accepted / st.spec_drafted) : 0.0;
-        std::printf("[%s] DFlash2: %d steps | %d/%d drafts accepted (%.1f%%) | mean %.2f tok/step\n",
+        std::printf("[%s] Spec: %d steps | %d/%d drafts accepted (%.1f%%) | mean %.2f tok/step",
                     label, st.spec_steps, st.spec_accepted, st.spec_drafted, acc_pct, mean_acc);
+        if (st.pld_steps > 0)   std::printf(" | PLD %d steps (+%d acc)", st.pld_steps, st.pld_accepted);
+        if (st.chain_steps > 0) std::printf(" | Chain2 %d steps", st.chain_steps);
+        std::printf("\n");
     }
     if (st.profile.n_calls > 0) {
         double n = (double)st.profile.n_calls;
@@ -176,8 +197,12 @@ int main(int argc, char** argv) {
     bool enable_thinking = false;
     bool chat_mode       = false;
     bool bench_mode      = false;
+    bool bench_suite     = false;
     bool bench_unseen    = false;
     bool allow_vram_engram = true;
+    bool zerocopy_host_engram = false;
+    NVFP4Options nv_opts;
+    MXOptions    mx_opts;
     int  serve_port      = 0;
     int  max_ctx         = 8192;
 
@@ -194,14 +219,42 @@ int main(int argc, char** argv) {
         else if (a == "--dflash") { dflash_path = need_arg("--dflash"); opts.use_dflash = true; }
         else if (a == "--dflash-conf") opts.dflash_min_conf = (float)std::atof(need_arg("--dflash-conf").c_str());
         else if (a == "--draft-k") opts.draft_k = std::atoi(need_arg("--draft-k").c_str());
+        else if (a == "--pld") opts.use_pld = true;
+        else if (a == "--pld-k") opts.pld_max_k = std::atoi(need_arg("--pld-k").c_str());
+        else if (a == "--chain") opts.chain_dflash = true;
+        else if (a == "--chain-conf") opts.chain_min_conf = (float)std::atof(need_arg("--chain-conf").c_str());
         else if (a == "--no-dflash") opts.use_dflash = false;
         else if (a == "--no-engram") opts.use_engram = false;
         else if (a == "--no-vram-engram") allow_vram_engram = false;
+        else if (a == "--engram-host") { zerocopy_host_engram = true; allow_vram_engram = false; }
+        else if (a == "--nvfp4") { nv_opts.enable = true; nv_opts.fp16_router = true; }
+        else if (a == "--nvfp4-all") { nv_opts.enable = true; nv_opts.fp16_router = true; nv_opts.quant_dense = true; nv_opts.quant_hc = true; }
+        else if (a == "--nvfp4-keep-gu") nv_opts.quant_moe_gu = false;
+        else if (a == "--nvfp4-keep-hc") nv_opts.quant_hc = false;
+        else if (a == "--nvfp4-keep-lmhead") nv_opts.quant_lmhead = false;
+        else if (a == "--dflash-nvfp4") nv_opts.dflash_nv_lm = true;
+        else if (a == "--mx") { mx_opts.enable = true; }
+        else if (a == "--super") {
+            // Super-Hybrid: NVFP4 (ue4m3 block-16) MoE + W8A8 Router + W8A8 HC + W4A8 Dense + W4A8 LMHead!
+            nv_opts.enable = true; nv_opts.quant_moe_gu = true; nv_opts.quant_moe_dn = true;
+            nv_opts.quant_dense = false; nv_opts.quant_hc = false; nv_opts.quant_lmhead = false;
+            mx_opts.enable = true; mx_opts.quant_moe_gu = false; mx_opts.quant_moe_dn = false;
+            mx_opts.quant_router = true; mx_opts.quant_hc = true; mx_opts.quant_dense = true; mx_opts.quant_lmhead = true;
+        }
+        else if (a == "--mx-keep-gu") mx_opts.quant_moe_gu = false;
+        else if (a == "--mx-keep-hc") mx_opts.quant_hc = false;
+        else if (a == "--mx-keep-dense") mx_opts.quant_dense = false;
+        else if (a == "--mx-keep-router") mx_opts.quant_router = false;
+        else if (a == "--mx-keep-lmhead") mx_opts.quant_lmhead = false;
+        else if (a == "--dflash-mx") mx_opts.dflash_mx_lm = true;
+        else if (a == "--dflash-w4a8") mx_opts.dflash_w4a8 = true;
+        else if (a == "--fp16-router") nv_opts.fp16_router = true;
         else if (a == "--prompt") prompt = need_arg("--prompt");
         else if (a == "--raw") raw_prompt = true;
         else if (a == "--think") enable_thinking = true;
         else if (a == "--chat") chat_mode = true;
         else if (a == "--bench") bench_mode = true;
+        else if (a == "--bench-suite") bench_suite = true;
         else if (a == "--bench-unseen") bench_unseen = true;
         else if (a == "--serve") serve_port = std::atoi(need_arg("--serve").c_str());
         else if (a == "--max-tokens") opts.max_tokens = std::atoi(need_arg("--max-tokens").c_str());
@@ -220,7 +273,7 @@ int main(int argc, char** argv) {
     }
 
     Qwen4Model model;
-    if (!model.load(model_path, engram_path, max_ctx, dflash_path, allow_vram_engram)) {
+    if (!model.load(model_path, engram_path, max_ctx, dflash_path, allow_vram_engram, zerocopy_host_engram, nv_opts, mx_opts)) {
         std::fprintf(stderr, "Failed to load Qwen4 model.\n");
         return 1;
     }
@@ -271,9 +324,9 @@ int main(int argc, char** argv) {
                 od.stream_stdout = false;
                 od.use_dflash = true;
                 od.dflash_min_conf = c;
-                // Warm graph for this conf
+                // Warm all M=2..8 CUDA Graphs for this conf before timing
                 GenerateStats st_w;
-                od.max_tokens = 16;
+                od.max_tokens = 64;
                 model.generate(ids, od, st_w);
                 od.max_tokens = opts.max_tokens;
                 GenerateStats st_d;
@@ -288,6 +341,137 @@ int main(int argc, char** argv) {
                 std::printf("[%s] Greedy parity vs M=1: %d/%d %s\n",
                             lbl, match, lim, (match == lim) ? "EXACT" : "DIFF");
             }
+            if (model.can_batch16()) {
+                struct ExtSpec { const char* name; float conf; bool chain; float cconf; bool pld; };
+                const ExtSpec exts[] = {
+                    {"DFlash2 C=0.25 + Chain(0.30)",      0.25f, true,  0.30f, false},
+                    {"DFlash2 C=0.25 + Chain(0.15)",      0.25f, true,  0.15f, false},
+                    {"DFlash2 C=0.25 + Chain(0.30) + PLD",0.25f, true,  0.30f, true },
+                };
+                for (const auto& ex : exts) {
+                    GenerateOptions od = opts;
+                    od.temperature = 0.0f; od.stream_stdout = false;
+                    od.use_dflash = true; od.dflash_min_conf = ex.conf;
+                    od.chain_dflash = ex.chain; od.chain_min_conf = ex.cconf;
+                    od.use_pld = ex.pld;
+                    GenerateStats st_w, st_d;
+                    od.max_tokens = 64; model.generate(ids, od, st_w);
+                    od.max_tokens = opts.max_tokens;
+                    auto d_toks = model.generate(ids, od, st_d);
+                    int match = 0, lim = (int)std::min(ref_toks.size(), d_toks.size());
+                    for (int i = 0; i < lim; ++i) if (ref_toks[i] == d_toks[i]) match++;
+                    print_stats(st_d, ex.name);
+                    std::printf("[%s] Greedy parity vs M=1: %d/%d %s\n",
+                                ex.name, match, lim, (match == lim) ? "EXACT" : "DIFF");
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (bench_suite) {
+        // Warmed 4-workload single-stream coding/agent benchmark with 100% exact greedy parity vs M=1!
+        const std::vector<std::pair<const char*, const char*>> tasks = {
+            {"C++17 RingBuf",
+             "Write a concise C++17 implementation of a lock-free ring buffer with atomic head and tail indices, and explain memory ordering."},
+            {"Python LRU-TTL",
+             "Write a clean Python class LRUTTLCache(capacity, ttl_seconds) using collections.OrderedDict with get(key), put(key, value), and lazy expiration. Output concise code only."},
+            {"Code Refactor",
+             "Refactor this C++ struct to use std::string_view, constexpr defaults, and noexcept move semantics. Output the updated C++ code only:\n"
+             "```cpp\n"
+             "struct ServiceConfig {\n"
+             "    std::string host = \"127.0.0.1\";\n"
+             "    int port = 8080;\n"
+             "    int max_connections = 1024;\n"
+             "    int read_timeout_ms = 5000;\n"
+             "    int write_timeout_ms = 5000;\n"
+             "    bool enable_tls = false;\n"
+             "    std::string tls_cert_path = \"/etc/ssl/certs/server.crt\";\n"
+             "    std::string tls_key_path = \"/etc/ssl/private/server.key\";\n"
+             "    bool enable_metrics = true;\n"
+             "    std::string metrics_endpoint = \"/metrics\";\n"
+             "};\n"
+             "```"},
+            {"JSON Rewrite",
+             "Rewrite this JSON array changing status from \"pending\" to \"active\", incrementing version by 1, and adding \"region\":\"us-east-1\" to each object. Output ONLY raw JSON:\n"
+             "[{\"id\":101,\"name\":\"alpha-node\",\"status\":\"pending\",\"version\":2,\"cpu\":16,\"mem_gb\":64,\"tier\":\"gold\"},"
+             "{\"id\":102,\"name\":\"beta-node\",\"status\":\"pending\",\"version\":2,\"cpu\":32,\"mem_gb\":128,\"tier\":\"gold\"},"
+             "{\"id\":103,\"name\":\"gamma-node\",\"status\":\"pending\",\"version\":2,\"cpu\":16,\"mem_gb\":64,\"tier\":\"silver\"},"
+             "{\"id\":104,\"name\":\"delta-node\",\"status\":\"pending\",\"version\":2,\"cpu\":64,\"mem_gb\":256,\"tier\":\"platinum\"},"
+             "{\"id\":105,\"name\":\"epsilon-node\",\"status\":\"pending\",\"version\":2,\"cpu\":32,\"mem_gb\":128,\"tier\":\"silver\"}]"}
+        };
+        std::vector<std::vector<int32_t>> enc(tasks.size());
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            std::string c = model.tokenizer().format_chat(tasks[i].second, "", false);
+            enc[i] = model.tokenizer().encode(c, true);
+        }
+
+        // Pre-warm CUDA Graphs for M=1..16 once on a separate prompt before timing!
+        {
+            std::string wc = model.tokenizer().format_chat(
+                "Repeat the exact sequence: A1 B2 C3 D4 E5 F6 G7 H8 A1 B2 C3 D4 E5 F6 G7 H8.", "", false);
+            auto wids = model.tokenizer().encode(wc, true);
+            GenerateOptions wu = opts;
+            wu.max_tokens = 32; wu.stream_stdout = false; wu.temperature = 0.0f;
+            GenerateStats ws;
+            wu.use_dflash = false; wu.use_pld = false; wu.chain_dflash = false;
+            model.generate(wids, wu, ws);
+            if (model.has_dflash()) {
+                wu.use_dflash = true; wu.dflash_min_conf = 0.25f;
+                model.generate(wids, wu, ws);
+                if (model.can_batch16()) {
+                    wu.chain_dflash = true; wu.chain_min_conf = 0.15f; wu.use_pld = true;
+                    model.generate(wids, wu, ws);
+                }
+            }
+        }
+
+        struct SuitePol { const char* name; bool df; float conf; bool chain; float cconf; bool pld; };
+        std::vector<SuitePol> pols = { {"M=1 Reference", false, 0.0f, false, 0.0f, false} };
+        if (model.has_dflash()) {
+            pols.push_back({"DFlash2 (K<=7, C=0.25)", true, 0.25f, false, 0.0f, false});
+            pols.push_back({"DFlash2 + PLD (6g/4g)",  true, 0.25f, false, 0.0f, true });
+            if (model.can_batch16()) {
+                pols.push_back({"DFlash2 + Chain (M<=15)", true, 0.25f, true, 0.30f, false});
+                pols.push_back({"DFlash2 + Chain + PLD",   true, 0.25f, true, 0.30f, true });
+            }
+        }
+
+        std::vector<std::vector<int32_t>> ref_out(tasks.size());
+        std::printf("\n=== PURE-VRAM RTX 5090 4-WORKLOAD SUITE (max %d tok/task, warmed steady-state) ===\n",
+                    opts.max_tokens);
+        for (size_t pi = 0; pi < pols.size(); ++pi) {
+            const auto& p = pols[pi];
+            double tot_ms = 0.0;
+            int tot_tok = 0, tot_match = 0, tot_steps = 0, tot_acc = 0, tot_drafted = 0;
+            std::printf("\n--- Policy: %s ---\n", p.name);
+            for (size_t ti = 0; ti < tasks.size(); ++ti) {
+                GenerateOptions go = opts;
+                go.temperature = 0.0f; go.stream_stdout = false;
+                go.use_dflash = p.df; go.dflash_min_conf = p.conf;
+                go.chain_dflash = p.chain; go.chain_min_conf = p.cconf;
+                go.use_pld = p.pld;
+                // Warm graph sizes specific to this task once (cold-capture excluded), then time steady-state!
+                GenerateStats st_w, st;
+                model.generate(enc[ti], go, st_w);
+                auto out = model.generate(enc[ti], go, st);
+                if (pi == 0) ref_out[ti] = out;
+
+                int match = 0, lim = (int)std::min(ref_out[ti].size(), out.size());
+                for (int k = 0; k < lim; ++k) if (ref_out[ti][k] == out[k]) match++;
+                double tps = st.decode_ms > 0 ? (1000.0 * st.gen_tokens / st.decode_ms) : 0.0;
+                double mean_tp = st.spec_steps > 0 ? (1.0 + (double)st.spec_accepted / st.spec_steps) : 1.0;
+                std::printf("  %-15s: %7.2f tok/s (%3d tok in %6.2f ms, %.2f tok/step, PLD=%d, Ch2=%d) | match %d/%d %s\n",
+                            tasks[ti].first, tps, st.gen_tokens, st.decode_ms, mean_tp,
+                            st.pld_steps, st.chain_steps, match, lim, (match == lim) ? "EXACT" : "DIFF");
+                tot_ms += st.decode_ms; tot_tok += st.gen_tokens; tot_match += match;
+                tot_steps += st.spec_steps; tot_acc += st.spec_accepted; tot_drafted += st.spec_drafted;
+            }
+            double agg_tps = tot_ms > 0 ? (1000.0 * tot_tok / tot_ms) : 0.0;
+            double mean_tp = tot_steps > 0 ? (1.0 + (double)tot_acc / tot_steps) : 1.0;
+            double acc_pct = tot_drafted > 0 ? (100.0 * tot_acc / tot_drafted) : 0.0;
+            std::printf("  AGGREGATE      : %7.2f tok/s (%3d tok in %6.2f ms) | %.2f tok/step (%.1f%%) | match %d/%d\n",
+                        agg_tps, tot_tok, tot_ms, mean_tp, acc_pct, tot_match, tot_tok);
         }
         return 0;
     }
@@ -325,16 +509,18 @@ int main(int argc, char** argv) {
             }
         }
 
-        struct PolicySpec { const char* name; bool use_dflash; float conf; };
+        struct PolicySpec { const char* name; bool use_dflash; float conf; bool chain; float cconf; bool pld; };
         std::vector<PolicySpec> policies = {
-            {"No-Spec (M=1 Ref)", false, 0.0f},
+            {"No-Spec (M=1 Ref)", false, 0.0f, false, 0.0f, false},
         };
         if (model.has_dflash()) {
-            policies.push_back({"DFlash2 Fixed K=7", true, 0.0f});
-            policies.push_back({"DFlash2 C=0.15",    true, 0.15f});
-            policies.push_back({"DFlash2 C=0.25",    true, 0.25f});
-            policies.push_back({"DFlash2 C=0.35",    true, 0.35f});
-            policies.push_back({"DFlash2 C=0.50",    true, 0.50f});
+            policies.push_back({"DFlash2 Fixed K=7", true, 0.0f, false, 0.0f, false});
+            policies.push_back({"DFlash2 C=0.25",    true, 0.25f, false, 0.0f, false});
+            policies.push_back({"DFlash2 C=0.35",    true, 0.35f, false, 0.0f, false});
+            policies.push_back({"DFlash2 C=0.50",    true, 0.50f, false, 0.0f, false});
+            if (model.can_batch16()) {
+                policies.push_back({"DFlash2 C=0.25 + Chain + PLD", true, 0.25f, true, 0.25f, true});
+            }
         }
 
         std::vector<std::vector<int32_t>> ref_outputs(domains.size());
@@ -352,6 +538,9 @@ int main(int argc, char** argv) {
                 go.stream_stdout   = false;
                 go.use_dflash      = pol.use_dflash;
                 go.dflash_min_conf = pol.conf;
+                go.chain_dflash    = pol.chain;
+                go.chain_min_conf  = pol.cconf;
+                go.use_pld         = pol.pld;
                 GenerateStats st;
                 auto out = model.generate(enc[di], go, st);
                 if (pi == 0) ref_outputs[di] = out;

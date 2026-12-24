@@ -2,6 +2,8 @@
 #include "gguf.h"
 #include "tokenizer.h"
 #include "kernels.cuh"
+#include "nvfp4_kernels.cuh"
+#include "mx_kernels.cuh"
 #include "dflash2.h"
 #include <vector>
 #include <string>
@@ -61,6 +63,29 @@ struct Qwen4Config {
     bool engram_in_vram = false;
 };
 
+struct NVFP4Options {
+    bool enable        = false; // Master switch: Blackwell sm_120a native NVFP4 Tensor Cores!
+    bool quant_moe_gu  = true;  // Convert MoE Gate+Up to NVFP4 (false = keep 2-bit IQ2_XS Gate+Up!)
+    bool quant_moe_dn  = true;  // Convert MoE Down to NVFP4 (2x faster than IQ2_S/IQ4_XS!)
+    bool quant_dense   = false; // Optional: convert qkvz/ssm_out/wq/wk/wv/wo/shexp (exact SOA is faster on 5090!)
+    bool quant_hc      = false; // Optional: convert 80x HC down/up (exact SOA Q8_0/Q6_K is faster & higher parity!)
+    bool quant_lmhead  = true;  // Convert LMHead (Trunk + DFlash2) to NVFP4 (-150 us/step!)
+    bool dflash_nv_lm  = false; // Exact GGUF Trunk + NVFP4 LMHead ONLY inside DFlash2 (100% exact parity!)
+    bool fp16_router   = false; // qheat-gpu FP16 MoE router (auto-enabled when enable=true!)
+};
+
+struct MXOptions {
+    bool enable        = false; // Master switch: Blackwell sm_120a native MX W4A8 + W8A8 Tensor Cores!
+    bool quant_moe_gu  = true;  // W4A8 Routed MoE Gate+Up (false = keep exact 2-bit IQ2_XS Gate+Up!)
+    bool quant_moe_dn  = true;  // W4A8 Routed MoE Down (12.68 us cold vs 20.5 us IQ2_S!)
+    bool quant_dense   = true;  // W4A8 qkvz/ssm_out/wq/wo/shexp + W8A8 ssm_ba/wk/wv!
+    bool quant_hc      = true;  // W8A8 81x HC Down+Up (fused RMSNorm->MXFP8, 0 standalone quantizes!)
+    bool quant_router  = true;  // W8A8 40x MoE Router (4.28 us vs 11.04 us FP32!)
+    bool quant_lmhead  = true;  // W4A8 LMHead (Trunk + DFlash2, 270 MB -> ~160 us!)
+    bool dflash_mx_lm  = false; // Optional: W4A8 LMHead ONLY inside DFlash2 (with exact Trunk LMHead!)
+    bool dflash_w4a8   = false; // Optional: Blackwell W4A8 5-layer DFlash2 drafter (-140 us/step, 0% Trunk parity impact!)
+};
+
 struct Qwen4LayerWeights {
     bool is_recurrent = true;
     bool is_ple       = false;
@@ -118,6 +143,40 @@ struct Qwen4LayerWeights {
     DeviceTensor ffn_up_shexp;
     DeviceTensor ffn_down_shexp;
     LayerRoutedExperts routed_exps;
+
+    // Optional Blackwell sm_120a Native NVFP4 + qheat-gpu FP16 Router weights!
+    NVFP4Tensor nv_hc_attn_down;
+    NVFP4Tensor nv_hc_attn_up;
+    NVFP4Tensor nv_hc_ffn_down;
+    NVFP4Tensor nv_hc_ffn_up;
+    NVFP4Tensor nv_wqkv_z;
+    NVFP4Tensor nv_ssm_ba;
+    NVFP4Tensor nv_ssm_out;
+    NVFP4Tensor nv_wq;
+    NVFP4Tensor nv_wk;
+    NVFP4Tensor nv_wv;
+    NVFP4Tensor nv_wo;
+    NVFP4Tensor nv_shexp_gu;
+    NVFP4Tensor nv_shexp_down;
+    LayerNVFP4Experts nv_exps;
+    half*       d_router_f16 = nullptr;
+
+    // Optional Blackwell sm_120a Native MX W4A8 + W8A8 weights!
+    MXW8Tensor       mx_hc_attn_down;
+    MXW8Tensor       mx_hc_attn_up;
+    MXW8Tensor       mx_hc_ffn_down;
+    MXW8Tensor       mx_hc_ffn_up;
+    MXW8Tensor       mx_router;
+    MXW4Tensor       mx_wqkv_z;
+    MXW8Tensor       mx_ssm_ba;
+    MXW4Tensor       mx_ssm_out;
+    MXW4Tensor       mx_wq;
+    MXW8Tensor       mx_wk;
+    MXW8Tensor       mx_wv;
+    MXW4Tensor       mx_wo;
+    MXW4Tensor       mx_shexp_gu;
+    MXW4Tensor       mx_shexp_down;
+    LayerMXW4Experts mx_exps;
 };
 
 struct GenerateOptions {
@@ -128,6 +187,10 @@ struct GenerateOptions {
     bool  use_dflash      = true;
     int   draft_k         = 7;
     float dflash_min_conf = 0.25f; // pure-VRAM optimum (0 = fixed K)
+    bool  use_pld         = false; // Zero-cost 4-gram Prompt Lookup Drafting (100% exact greedy!)
+    int   pld_max_k       = 15;    // Max PLD draft tokens (up to 15 in --super/--mx, 7 otherwise)
+    bool  chain_dflash    = false; // Adaptive 2-block chained DFlash2 (M<=15 verify in 1 pass!)
+    float chain_min_conf  = 0.30f; // Trigger Block 2 when Block 1 hits K=7 with cum_conf >= threshold
     bool  use_engram      = true;
     bool  stream_stdout   = true;
     bool  profile         = false;
@@ -153,6 +216,9 @@ struct GenerateStats {
     int    spec_steps    = 0;
     int    spec_drafted  = 0;
     int    spec_accepted = 0;
+    int    pld_steps     = 0;
+    int    pld_accepted  = 0;
+    int    chain_steps   = 0;
     StageProfile profile;
 };
 
@@ -165,7 +231,10 @@ public:
               const std::string& engram_shard2_path = "",
               int max_ctx = 8192,
               const std::string& dflash_gguf_path = "",
-              bool allow_vram_engram = true);
+              bool allow_vram_engram = true,
+              bool zerocopy_host_engram = false,
+              const NVFP4Options& nvfp4_opts = NVFP4Options{},
+              const MXOptions& mx_opts = MXOptions{});
 
     void reset_state();
 
@@ -176,6 +245,10 @@ public:
     const Qwen4Config& config() const { return cfg_; }
     const Qwen4Tokenizer& tokenizer() const { return tok_; }
     bool has_dflash() const { return dflash_ != nullptr; }
+    bool can_batch16() const {
+        return mx_opts_.enable && mx_opts_.quant_hc && mx_opts_.quant_router &&
+               mx_opts_.quant_dense && mx_opts_.quant_lmhead;
+    }
     int max_ctx() const { return max_ctx_; }
 
 private:
@@ -185,16 +258,20 @@ private:
     std::unique_ptr<DFlash2Drafter> dflash_;
 
     int max_ctx_ = 8192;
-    static constexpr int MAX_BATCH = 8;
+    static constexpr int MAX_BATCH = 16;
 
-    // 3 CUDA streams for parallel DAG fork/join inside CUDA Graph capture!
-    cudaStream_t stream_main_ = nullptr;
-    cudaStream_t stream_aux1_ = nullptr;
-    cudaStream_t stream_aux2_ = nullptr;
-    cudaEvent_t  ev_fork1_    = nullptr;
-    cudaEvent_t  ev_fork2_    = nullptr;
-    cudaEvent_t  ev_join1_    = nullptr;
-    cudaEvent_t  ev_join2_    = nullptr;
+    // 4 CUDA streams for parallel DAG fork/join + async DFlash2 inject inside CUDA Graph capture!
+    cudaStream_t stream_main_   = nullptr;
+    cudaStream_t stream_aux1_   = nullptr;
+    cudaStream_t stream_aux2_   = nullptr;
+    cudaStream_t stream_dflash_ = nullptr;
+    cudaEvent_t  ev_fork1_      = nullptr;
+    cudaEvent_t  ev_fork2_      = nullptr;
+    cudaEvent_t  ev_join1_      = nullptr;
+    cudaEvent_t  ev_join2_      = nullptr;
+    cudaEvent_t  ev_df_tap_     = nullptr;
+    cudaEvent_t  ev_df_done_    = nullptr;
+    void*        h_ple_zerocopy_ = nullptr;
 
     // GPU-resident global weights (token_embd + output HC + LM head + optional GPU Engram!)
     DeviceTensor tok_embd_w_;
@@ -202,6 +279,27 @@ private:
     DeviceTensor hc_head_down_;
     DeviceTensor hc_head_up_;
     DeviceTensor output_w_;
+    NVFP4Tensor  nv_output_w_;
+    NVFP4Options nv_opts_;
+    NVFP4Act     nv_act_8k_;
+    NVFP4Act     nv_act_4k_;
+    NVFP4Act     nv_act_2k_;
+    NVFP4Act     nv_sh_inter_;
+    NVFP4Act     nv_act_df_;
+    NVFP4MoEInter nv_moe_inter_;
+    float*       d_nv_hc_part_ = nullptr; // [16, 8, 272] deterministic Split-K scratch for NVFP4 HC down!
+    MXW8Tensor   mx_hc_head_down_;
+    MXW8Tensor   mx_hc_head_up_;
+    MXW4Tensor   mx_output_w_;
+    MXOptions    mx_opts_;
+    MXFP8Act     mx_act_8k_;
+    MXFP8Act     mx_act_4k_;
+    MXFP8Act     mx_act_2k_;
+    MXFP8Act     mx_sh_inter_;
+    MXFP8Act     mx_act_df_;
+    MXFP8MoEInter mx_moe_inter_;
+    float*       d_mx_part_     = nullptr; // [4, 16, 2048] scratch for W8A8 Router/HC & W4A8 Split-K=4!
+    float*       d_mx_aux_part_ = nullptr; // [8, 16, 512] dedicated Split-K=8 scratch for aux stream W8A8!
     std::vector<Qwen4LayerWeights> layers_;
     std::vector<void*> gpu_allocs_;
 
@@ -319,7 +417,14 @@ private:
                      float* d_cur_out, float* d_inject_out, int M,
                      const float* d_prev_block_out = nullptr,
                      const float* d_prev_inject    = nullptr,
-                     bool already_normed_q8        = false);
+                     bool already_normed_q8        = false,
+                     const NVFP4Tensor* nv_down    = nullptr,
+                     const NVFP4Tensor* nv_up      = nullptr,
+                     bool need_cur_nvfp4           = false,
+                     bool need_cur_q8              = true,
+                     const MXW8Tensor* mx_down     = nullptr,
+                     const MXW8Tensor* mx_up       = nullptr,
+                     bool need_cur_mx              = false);
 
     void emit_layer_delta_net(int il, const float* d_cur, float* d_out, int M, bool save_trace, bool parallel_dag, bool split_state_io = false);
     void emit_layer_full_attn(int il, const float* d_cur, float* d_out, int M, int pos_start,
@@ -330,7 +435,8 @@ private:
     void emit_full_trunk_body(int M, int pos_start, const int32_t* d_pos_ptr,
                               bool only_last_logits, bool save_replay_trace,
                               bool need_logits, bool run_argmax, bool snapshot_first,
-                              bool capture_dflash, bool parallel_dag);
+                              bool capture_dflash, bool parallel_dag,
+                              bool async_dflash_inject = false);
 
     void forward_trunk(const std::vector<int32_t>& tokens,
                        int pos_start,
@@ -339,7 +445,8 @@ private:
                        bool need_logits,
                        bool run_argmax,
                        bool snapshot_first,
-                       bool tokens_already_on_gpu = false);
+                       bool tokens_already_on_gpu = false,
+                       bool async_dflash_inject = false);
 
     void restore_and_replay_recurrent_states(int n_accept, int src_buf, cudaStream_t stream = nullptr);
 };
