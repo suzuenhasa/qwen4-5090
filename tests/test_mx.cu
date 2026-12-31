@@ -622,6 +622,89 @@ int main() {
         }
     }
 
+    // 7. W8A8 Linear (2560x2048 + d_M_actual), W8A8 GateUp+SiLU (6144x2048), and W8A8 Split-K=6 Down (2048x6144)
+    {
+        const int M = 7, D = 2048, NQKV = 2560, FF = 6144;
+        std::vector<float> hWqkv((size_t)NQKV * D), hWg((size_t)FF * D), hWu((size_t)FF * D), hWd((size_t)D * FF), hX((size_t)M * D);
+        for (auto& v : hWqkv) v = nd(rng) * 0.25f;
+        for (auto& v : hWg)   v = nd(rng) * 0.25f;
+        for (auto& v : hWu)   v = nd(rng) * 0.25f;
+        for (auto& v : hWd)   v = nd(rng) * 0.25f;
+        for (auto& v : hX)    v = nd(rng);
+
+        std::vector<float> ref_qkv((size_t)4 * NQKV, 0.0f), ref_mlp((size_t)M * D, 0.0f);
+        for (int m = 0; m < 4; ++m)
+            for (int r = 0; r < NQKV; ++r) {
+                double s = 0;
+                for (int k = 0; k < D; ++k) s += (double)hWqkv[(size_t)r * D + k] * hX[(size_t)m * D + k];
+                ref_qkv[(size_t)m * NQKV + r] = (float)s;
+            }
+        for (int m = 0; m < M; ++m) {
+            std::vector<float> hi(FF);
+            for (int r = 0; r < FF; ++r) {
+                double g = 0, u = 0;
+                for (int k = 0; k < D; ++k) {
+                    g += (double)hWg[(size_t)r * D + k] * hX[(size_t)m * D + k];
+                    u += (double)hWu[(size_t)r * D + k] * hX[(size_t)m * D + k];
+                }
+                hi[r] = (float)((g / (1.0 + std::exp(-g))) * u);
+            }
+            for (int r = 0; r < D; ++r) {
+                double s = 0;
+                for (int k = 0; k < FF; ++k) s += (double)hWd[(size_t)r * FF + k] * hi[k];
+                ref_mlp[(size_t)m * D + r] = (float)s;
+            }
+        }
+
+        float *dWqkv, *dWg, *dWu, *dWd, *dX, *dYqkv, *dYpart;
+        int32_t* dMact;
+        int32_t hMact = 4;
+        CUDA_CHECK(cudaMalloc(&dWqkv, hWqkv.size()*4)); CUDA_CHECK(cudaMemcpy(dWqkv, hWqkv.data(), hWqkv.size()*4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&dWg,   hWg.size()*4));   CUDA_CHECK(cudaMemcpy(dWg,   hWg.data(),   hWg.size()*4,   cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&dWu,   hWu.size()*4));   CUDA_CHECK(cudaMemcpy(dWu,   hWu.data(),   hWu.size()*4,   cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&dWd,   hWd.size()*4));   CUDA_CHECK(cudaMemcpy(dWd,   hWd.data(),   hWd.size()*4,   cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&dX,    hX.size()*4));    CUDA_CHECK(cudaMemcpy(dX,    hX.data(),    hX.size()*4,    cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&dYqkv, (size_t)M * NQKV * 4));
+        CUDA_CHECK(cudaMalloc(&dYpart,(size_t)6 * M * D * 4));
+        CUDA_CHECK(cudaMalloc(&dMact, sizeof(int32_t)));
+        CUDA_CHECK(cudaMemcpy(dMact, &hMact, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        MXW8Tensor Wqkv{}, Wgu{}, Wdn{};
+        size_t qb = 0;
+        Wqkv.N = NQKV; Wqkv.N_pad = NQKV; Wqkv.K = D; Wqkv.nbytes = q4k::mx_w8_matrix_bytes(NQKV, D, &qb);
+        CUDA_CHECK(cudaMalloc(&Wqkv.ptr, Wqkv.nbytes)); Wqkv.q_ptr = (uint4*)Wqkv.ptr; Wqkv.sf_ptr = (uint8_t*)Wqkv.ptr + qb;
+        q4k::mx_pack_w8_from_f32(dWqkv, NQKV, D, Wqkv.ptr, 0);
+
+        Wgu.N = 2 * FF; Wgu.N_pad = 2 * FF; Wgu.K = D; Wgu.nbytes = q4k::mx_w8_matrix_bytes(2 * FF, D, &qb);
+        CUDA_CHECK(cudaMalloc(&Wgu.ptr, Wgu.nbytes)); Wgu.q_ptr = (uint4*)Wgu.ptr; Wgu.sf_ptr = (uint8_t*)Wgu.ptr + qb;
+        q4k::mx_pack_w8_gate_up_paired(dWg, dWu, FF, D, Wgu.ptr, 0);
+
+        Wdn.N = D; Wdn.N_pad = D; Wdn.K = FF; Wdn.nbytes = q4k::mx_w8_matrix_bytes(D, FF, &qb);
+        CUDA_CHECK(cudaMalloc(&Wdn.ptr, Wdn.nbytes)); Wdn.q_ptr = (uint4*)Wdn.ptr; Wdn.sf_ptr = (uint8_t*)Wdn.ptr + qb;
+        q4k::mx_pack_w8_from_f32(dWd, D, FF, Wdn.ptr, 0);
+
+        MXFP8Act X = alloc_mx(D), I6k = alloc_mx(FF);
+        q4k::mxfp8_quantize_f32(dX, X, M, D, 0);
+        q4k::w8a8_linear_forward(Wqkv, X, dYqkv, nullptr, M, 0, dMact);
+        q4k::w8a8_shexp_gate_up_silu_quant(Wgu, X, I6k, M, 0);
+        q4k::w8a8_linear_6k_splitk6_part(Wdn, I6k, dYpart, M, 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> got_qkv((size_t)4 * NQKV), got_part((size_t)6 * M * D), got_mlp((size_t)M * D, 0.0f);
+        CUDA_CHECK(cudaMemcpy(got_qkv.data(),  dYqkv,  got_qkv.size()*4,  cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_part.data(), dYpart, got_part.size()*4, cudaMemcpyDeviceToHost));
+        for (int sk = 0; sk < 6; ++sk)
+            for (int i = 0; i < M * D; ++i) got_mlp[i] += got_part[(size_t)sk * M * D + i];
+
+        check("W8A8 Linear 2560x2048 d_M_actual=4 (vs FP32)", rel_l2(got_qkv, ref_qkv), 0.05f);
+        check("W8A8 DFlash2 MLP 6144x2048+SplitK=6 (vs FP32)", rel_l2(got_mlp, ref_mlp), 0.08f);
+
+        cudaFree(dWqkv); cudaFree(dWg); cudaFree(dWu); cudaFree(dWd); cudaFree(dX);
+        cudaFree(dYqkv); cudaFree(dYpart); cudaFree(dMact);
+        cudaFree(Wqkv.ptr); cudaFree(Wgu.ptr); cudaFree(Wdn.ptr);
+        free_mx(X); free_mx(I6k);
+    }
+
     std::printf("\n=== MX W4A8/W8A8 SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

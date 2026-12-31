@@ -5,6 +5,7 @@
 #include "nvfp4_kernels.cuh"
 #include "mx_kernels.cuh"
 #include "dflash2.h"
+#include "casd.h"
 #include <vector>
 #include <string>
 #include <cstdint>
@@ -65,8 +66,11 @@ struct Qwen4Config {
 
 struct NVFP4Options {
     bool enable        = false; // Master switch: Blackwell sm_120a native NVFP4 Tensor Cores!
-    bool quant_moe_gu  = true;  // Convert MoE Gate+Up to NVFP4 (false = keep 2-bit IQ2_XS Gate+Up!)
-    bool quant_moe_dn  = true;  // Convert MoE Down to NVFP4 (2x faster than IQ2_S/IQ4_XS!)
+    bool quant_moe_gu  = true;  // Convert MoE Gate+Up to NVFP4/NV2 (false = keep 2-bit IQ2_XS Gate+Up!)
+    bool quant_moe_dn  = true;  // Convert MoE Down to NVFP4/NV2 (2x faster than IQ2_S/IQ4_XS!)
+    bool use_nv2_moe   = false; // Force 2-bit pre-swizzled NV2 Tensor-Core MoE (0.94 MiB/exp, 50% less GDDR7!)
+    bool use_nv3_moe   = false; // Force 3-bit pre-swizzled NV3 Tensor-Core MoE (1.31 MiB/exp, +-{0.5,1.5,3,6}!)
+    bool auto_nv_moe   = false; // Per-tensor auto NV3 (<=3.5-bpw IQ1/IQ2/IQ3 GGUF) + NVFP4 (>=4-bpw GGUF)!
     bool quant_dense   = false; // Optional: convert qkvz/ssm_out/wq/wk/wv/wo/shexp (exact SOA is faster on 5090!)
     bool quant_hc      = false; // Optional: convert 80x HC down/up (exact SOA Q8_0/Q6_K is faster & higher parity!)
     bool quant_lmhead  = true;  // Convert LMHead (Trunk + DFlash2) to NVFP4 (-150 us/step!)
@@ -84,6 +88,7 @@ struct MXOptions {
     bool quant_lmhead  = true;  // W4A8 LMHead (Trunk + DFlash2, 270 MB -> ~160 us!)
     bool dflash_mx_lm  = false; // Optional: W4A8 LMHead ONLY inside DFlash2 (with exact Trunk LMHead!)
     bool dflash_w4a8   = false; // Optional: Blackwell W4A8 5-layer DFlash2 drafter (-140 us/step, 0% Trunk parity impact!)
+    bool dflash_w8a8   = false; // Lossless 8-bit W8A8 5-layer DFlash2 drafter (auto in --super, 0% acceptance loss!)
 };
 
 struct Qwen4LayerWeights {
@@ -117,6 +122,7 @@ struct Qwen4LayerWeights {
     DeviceTensor ssm_out;
 
     // Full / QSA Attention
+    bool         has_indexer = false;
     DeviceTensor wq;
     DeviceTensor wk;
     DeviceTensor wv;
@@ -173,7 +179,10 @@ struct Qwen4LayerWeights {
     MXW4Tensor       mx_wq;
     MXW8Tensor       mx_wk;
     MXW8Tensor       mx_wv;
+    MXW8Tensor       mx_wkvi;     // Combined [wk(512); wv(512); idx_k(128); idx_q(512)] (1664x2048) <1-wave W8A8!
     MXW4Tensor       mx_wo;
+    MXW8Tensor       mx_ple_key;  // Layer-1 PLE key (8192x2048) Lossless 8-bit W8A8
+    MXW8Tensor       mx_ple_val;  // Layer-1 PLE val (8192x2048) Lossless 8-bit W8A8
     MXW4Tensor       mx_shexp_gu;
     MXW4Tensor       mx_shexp_down;
     LayerMXW4Experts mx_exps;
@@ -187,10 +196,13 @@ struct GenerateOptions {
     bool  use_dflash      = true;
     int   draft_k         = 7;
     float dflash_min_conf = 0.25f; // pure-VRAM optimum (0 = fixed K)
+    bool  use_casd        = false; // CASD-5090: L2-aware & MoE-fanout Renewal-Reward horizon controller
+    bool  use_tail_pld    = true;  // Zero-cost neural-anchored Tail-PLD extension (M<=16, 100% exact greedy!)
     bool  use_pld         = false; // Zero-cost 4-gram Prompt Lookup Drafting (100% exact greedy!)
     int   pld_max_k       = 15;    // Max PLD draft tokens (up to 15 in --super/--mx, 7 otherwise)
     bool  chain_dflash    = false; // Adaptive 2-block chained DFlash2 (M<=15 verify in 1 pass!)
     float chain_min_conf  = 0.30f; // Trigger Block 2 when Block 1 hits K=7 with cum_conf >= threshold
+    int   prefill_batch   = 0;     // 0 = auto (64 in --super/--mx, 8 otherwise)
     bool  use_engram      = true;
     bool  stream_stdout   = true;
     bool  profile         = false;
@@ -219,6 +231,11 @@ struct GenerateStats {
     int    pld_steps     = 0;
     int    pld_accepted  = 0;
     int    chain_steps   = 0;
+    int    casd_steps    = 0;
+    float  casd_T_base   = 0.0f;
+    float  casd_c_group  = 0.0f;
+    float  casd_gamma    = 0.0f;
+    double mean_moe_grps = 0.0;
     StageProfile profile;
 };
 
@@ -247,7 +264,14 @@ public:
     bool has_dflash() const { return dflash_ != nullptr; }
     bool can_batch16() const {
         return mx_opts_.enable && mx_opts_.quant_hc && mx_opts_.quant_router &&
-               mx_opts_.quant_dense && mx_opts_.quant_lmhead;
+               mx_opts_.quant_dense && (mx_opts_.quant_lmhead || nv_opts_.quant_lmhead);
+    }
+    bool can_prefill64() const {
+        return mx_opts_.enable && mx_opts_.quant_hc && mx_opts_.quant_router && mx_opts_.quant_dense;
+    }
+    bool can_zero_sync_verify() const {
+        return mx_opts_.enable && mx_opts_.quant_hc && mx_opts_.quant_router &&
+               mx_opts_.quant_dense && (mx_opts_.quant_lmhead || nv_opts_.quant_lmhead);
     }
     int max_ctx() const { return max_ctx_; }
 
@@ -256,9 +280,15 @@ private:
     Qwen4Config    cfg_;
     Qwen4Tokenizer tok_;
     std::unique_ptr<DFlash2Drafter> dflash_;
+    CacheAwareSpecController5090    casd_;
 
     int max_ctx_ = 8192;
-    static constexpr int MAX_BATCH = 16;
+    static constexpr int MAX_BATCH         = 16; // Speculative / replay trace max batch
+    static constexpr int MAX_PREFILL_BATCH = 64; // Tiled NT=4 prefill batch size!
+
+    // Contiguous 84.4 MiB 96 MB L2-persisting arena for [40x mx_router + 40x mx_shexp_gu + 40x mx_shexp_down]
+    uint8_t* d_l2_persist_slab_ = nullptr;
+    size_t   l2_slab_bytes_     = 0;
 
     // 4 CUDA streams for parallel DAG fork/join + async DFlash2 inject inside CUDA Graph capture!
     cudaStream_t stream_main_   = nullptr;
@@ -295,6 +325,7 @@ private:
     MXFP8Act     mx_act_8k_;
     MXFP8Act     mx_act_4k_;
     MXFP8Act     mx_act_2k_;
+    MXFP8Act     mx_ple_act_;
     MXFP8Act     mx_sh_inter_;
     MXFP8Act     mx_act_df_;
     MXFP8MoEInter mx_moe_inter_;
@@ -318,14 +349,16 @@ private:
     std::vector<int> layer_to_recr_idx_;
     std::vector<int> layer_to_full_idx_;
 
-    float* d_gdn_state_           = nullptr; // [n_recr, 32, 128, 128] (buffer 0)
+    float* d_gdn_state_           = nullptr; // [n_recr, 32, 128, 128] full-precision FP32 GDN state (buffer 0)
+    half*  d_gdn_state_f16_       = nullptr; // [n_recr, 32, 128, 128] canonicalized FP16 fallback (buffer 0)
     float* d_gdn_conv_state_      = nullptr; // [n_recr, 3, 8192]      (buffer 0)
-    float* d_ple_conv_state_      = nullptr; // [9, 8192]
+    float* d_ple_conv_state_      = nullptr; // [9, 8192]              (buffer 0)
 
     // Speculative rollback double-buffers & traces (buffer 1 = zero-copy ping-pong snapshot!)
-    float* d_gdn_state_snap_      = nullptr; // [n_recr, 32, 128, 128] (buffer 1)
+    float* d_gdn_state_snap_      = nullptr; // [n_recr, 32, 128, 128] full-precision FP32 GDN state (buffer 1)
+    half*  d_gdn_state_snap_f16_  = nullptr; // [n_recr, 32, 128, 128] canonicalized FP16 fallback (buffer 1)
     float* d_gdn_conv_state_snap_ = nullptr; // [n_recr, 3, 8192]      (buffer 1)
-    float* d_ple_conv_state_snap_ = nullptr;
+    float* d_ple_conv_state_snap_ = nullptr; // [9, 8192]              (buffer 1)
     int    gdn_state_buf_         = 0;       // active GDN state buffer index (0 or 1, 0-copy ping-pong!)
     float* d_trace_q_             = nullptr; // [n_recr, MAX_BATCH, 2048]
     float* d_trace_k_             = nullptr; // [n_recr, MAX_BATCH, 2048]
@@ -369,9 +402,10 @@ private:
     float*      d_attn_qfull_  = nullptr; // [MAX_BATCH, 8192]
     float*      d_attn_q_      = nullptr; // [MAX_BATCH, 4096]
     float*      d_attn_gate_   = nullptr; // [MAX_BATCH, 4096]
-    float*      d_attn_k_      = nullptr; // [MAX_BATCH, 512]
-    float*      d_attn_v_      = nullptr; // [MAX_BATCH, 512]
-    float*      d_attn_out_    = nullptr; // [MAX_BATCH, 4096]
+    float*      d_attn_k_      = nullptr; // [MAX_PREFILL_BATCH, 512]
+    float*      d_attn_v_      = nullptr; // [MAX_PREFILL_BATCH, 512]
+    float*      d_kvi_         = nullptr; // [MAX_PREFILL_BATCH, 1664] combined [wk; wv; idx_k; idx_q]
+    float*      d_attn_out_    = nullptr; // [MAX_PREFILL_BATCH, 4096]
     float*      d_idx_q_       = nullptr; // [MAX_BATCH, 512]
     float*      d_idx_k_       = nullptr; // [MAX_BATCH, 128]
     float*      d_ple_key_     = nullptr; // [MAX_BATCH, 8192]
@@ -388,10 +422,21 @@ private:
     float*      d_moe_inter_f32_= nullptr;// [MAX_BATCH * 8, 512] (16-128 KB, 100% L2-resident!)
     block_q8_1* d_moe_inter_q8_ = nullptr;// [MAX_BATCH * 8, 16]  (5-40 KB, pre-quantized ONCE for coalesced MoE Down!)
     float*      d_moe_part_    = nullptr; // [MAX_BATCH * 8, 2048]
-    ExpertGroupTask* d_groups_ = nullptr; // [MAX_BATCH * 8]
+    ExpertGroupTask* d_groups_ = nullptr; // [MAX_PREFILL_BATCH * 8]
     int32_t*    d_n_groups_    = nullptr; // [1]
     float*      d_logits_      = nullptr; // [MAX_BATCH, vocab_size]
-    int32_t*    d_argmax_      = nullptr; // [MAX_BATCH]
+    int32_t*    d_argmax_      = nullptr; // [MAX_PREFILL_BATCH]
+
+    // Zero-sync device-masked verify + GPU-resident CASD-5090 buffers
+    int32_t*          d_M_actual_            = nullptr; // [1] written on GPU by DFlash2 propose_async
+    int32_t*          d_step_moe_groups_     = nullptr; // [1] accumulated across 40 routers per verify step
+    CASDDeviceParams* d_casd_params_         = nullptr; // [1] 64-byte Renewal-Reward horizon params
+    int32_t*          d_casd_tags_           = nullptr; // [1024] 4 KB L2 residency token tag filter
+    static constexpr int CASD_RING = 8;
+    int               casd_slot_             = 0;
+    CASDDeviceParams* h_casd_params_pin_     = nullptr; // [CASD_RING]
+    int32_t*          h_casd_tags_pin_       = nullptr; // [CASD_RING * 1024]
+    int32_t*          h_step_moe_groups_pin_ = nullptr; // [1]
 
     // Tiny pinned host buffers (< 100 KB total; 1024-slot ring avoids async prefill overwrites!)
     static constexpr int PIN_RING = 1024;
@@ -424,19 +469,24 @@ private:
                      bool need_cur_q8              = true,
                      const MXW8Tensor* mx_down     = nullptr,
                      const MXW8Tensor* mx_up       = nullptr,
-                     bool need_cur_mx              = false);
+                     bool need_cur_mx              = false,
+                     const int32_t* d_M_act        = nullptr);
 
-    void emit_layer_delta_net(int il, const float* d_cur, float* d_out, int M, bool save_trace, bool parallel_dag, bool split_state_io = false);
+    void emit_layer_delta_net(int il, const float* d_cur, float* d_out, int M, bool save_trace, bool parallel_dag,
+                              bool split_state_io = false, const int32_t* d_M_act = nullptr);
     void emit_layer_full_attn(int il, const float* d_cur, float* d_out, int M, int pos_start,
-                              const int32_t* d_pos_start, bool parallel_dag);
+                              const int32_t* d_pos_start, bool parallel_dag, const int32_t* d_M_act = nullptr);
     void emit_layer_moe(int il, const float* d_cur, float* d_out, int M, bool parallel_dag,
-                        bool fuse_next_hc_norm = false, int next_il = -1);
+                        bool fuse_next_hc_norm = false, int next_il = -1, const int32_t* d_M_act = nullptr,
+                        int32_t* d_step_moe_groups = nullptr);
 
     void emit_full_trunk_body(int M, int pos_start, const int32_t* d_pos_ptr,
                               bool only_last_logits, bool save_replay_trace,
                               bool need_logits, bool run_argmax, bool snapshot_first,
                               bool capture_dflash, bool parallel_dag,
-                              bool async_dflash_inject = false);
+                              bool async_dflash_inject = false,
+                              const int32_t* d_M_act = nullptr,
+                              bool count_moe_groups = false);
 
     void forward_trunk(const std::vector<int32_t>& tokens,
                        int pos_start,
@@ -446,7 +496,9 @@ private:
                        bool run_argmax,
                        bool snapshot_first,
                        bool tokens_already_on_gpu = false,
-                       bool async_dflash_inject = false);
+                       bool async_dflash_inject = false,
+                       int device_masked_M_max = 0,
+                       bool count_moe_groups = false);
 
     void restore_and_replay_recurrent_states(int n_accept, int src_buf, cudaStream_t stream = nullptr);
 };

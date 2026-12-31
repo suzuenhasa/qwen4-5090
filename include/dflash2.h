@@ -3,6 +3,7 @@
 #include "kernels.cuh"
 #include "nvfp4_kernels.cuh"
 #include "mx_kernels.cuh"
+#include "casd.h"
 #include <vector>
 #include <string>
 #include <cstdint>
@@ -50,11 +51,18 @@ struct DFlash2LayerWeights {
     DeviceTensor ffn_conv_base;
     DeviceTensor ffn_conv_proj;
 
-    // Optional Blackwell sm_120a W4A8 Tensor-Core weights for DFlash2 (2.5x faster propose, 0% Trunk parity impact!)
+    // Optional Blackwell sm_120a W4A8 / Lossless 8-bit W8A8 Tensor-Core weights for DFlash2 (0% Trunk parity impact!)
     MXW4Tensor mx_wqkv;
+    MXW8Tensor mx8_wqkv;
+    MXW8Tensor mx_wkv;            // [512, 2048] combined [wk; wv] for single-launch W8A8 inject!
     MXW4Tensor mx_wo;
+    MXW8Tensor mx8_wo;
     MXW4Tensor mx_ffn_gu;
+    MXW8Tensor mx8_ffn_gu;
     MXW4Tensor mx_w_down;
+    MXW8Tensor mx8_w_down;
+    MXW8Tensor mx_attn_conv_proj; // [512, 2048] W8A8 Split-K=8
+    MXW8Tensor mx_ffn_conv_proj;  // [512, 2048] W8A8 Split-K=8
 };
 
 // Pure-VRAM RTX 5090 DFlash2 Drafter:
@@ -70,7 +78,8 @@ public:
     bool load(const std::string& gguf_path,
               const DeviceTensor& target_tok_embd_gpu,
               int target_vocab_size,
-              bool use_w4a8 = false);
+              bool use_w4a8 = false,
+              bool use_w8a8 = false);
 
     void reset();
 
@@ -82,9 +91,35 @@ public:
     void inject(const float* d_target_feats, int pos_start, int n_tokens,
                 cudaStream_t stream, cudaStream_t aux_stream = nullptr);
 
-    // 100% GPU propose + GPU Candidate Selector Walk!
-    // Writes verify_toks[0..cur_k] directly into d_verify_toks_out on GPU AND downloads tiny 40-byte
-    // [cur_k, anchor, draft_0..draft_6, cum_conf_bits] to host so host launches exact forward_trunk graph!
+    // Zero-sync 100% GPU propose + GPU Candidate Selector Walk + optional CASD-5090 Renewal-Reward horizon!
+    // Populates d_verify_toks_out[0..cur_k] and *d_M_actual_out = cur_k + 1 directly on GPU AND queues a
+    // 40-byte async D2H copy to h_draft_out_pin_ WITHOUT synchronizing the stream!
+    void propose_async(int32_t anchor_token,
+                       int pos,
+                       int n_draft,
+                       float min_cum_conf,
+                       const DeviceTensor& target_output_w,
+                       const DeviceTensor& target_tok_embd_gpu,
+                       float* d_shared_logits,
+                       int32_t* d_verify_toks_out,
+                       int32_t* d_M_actual_out,
+                       cudaStream_t stream,
+                       cudaStream_t aux_stream = nullptr,
+                       const NVFP4Tensor* nvfp4_output_w = nullptr,
+                       const NVFP4Act* nvfp4_act = nullptr,
+                       const MXW4Tensor* mx_output_w = nullptr,
+                       const MXFP8Act* mx_act = nullptr,
+                       int valid_ctx_override = -1,
+                       bool write_prov_kv = false,
+                       const CASDDeviceParams* d_casd_params = nullptr,
+                       const int32_t* d_casd_recent_tags = nullptr);
+
+    // Read h_draft_out_pin_ after the downstream verify stream has synchronized.
+    int read_last_propose(int max_n_draft,
+                          std::vector<int32_t>& out_draft_tokens,
+                          float* out_cum_conf = nullptr) const;
+
+    // Synchronous convenience wrapper (propose_async + cudaStreamSynchronize + read_last_propose).
     void propose(int32_t anchor_token,
                  int pos,
                  int n_draft,
@@ -102,7 +137,10 @@ public:
                  const MXFP8Act* mx_act = nullptr,
                  float* out_cum_conf = nullptr,
                  int valid_ctx_override = -1,
-                 bool write_prov_kv = false);
+                 bool write_prov_kv = false,
+                 const CASDDeviceParams* d_casd_params = nullptr,
+                 const int32_t* d_casd_recent_tags = nullptr,
+                 int32_t* d_M_actual_out = nullptr);
 
     // Emit inject ops directly onto `stream` (for overlapping inside Trunk CUDA Graph right after last tap layer!)
     void emit_inject_ops(const float* d_target_feats, const int32_t* d_pos_ptr,
@@ -120,11 +158,17 @@ private:
     DFlash2Config cfg_;
     std::vector<DFlash2LayerWeights> layers_;
     DeviceTensor fc_w_;
+    MXW4Tensor   mx_fc_w_;         // [2048, 10240] Split-K=5 W4A8 inject encoder!
     DeviceTensor enc_norm_;
     DeviceTensor out_norm_;
     DeviceTensor sel_hidden_w_;
-    DeviceTensor sel_pred_w_; // GPU-resident Q4_K [248320, 256] (35.8 MiB)
-    DeviceTensor sel_succ_w_; // GPU-resident Q4_K [248320, 256] (35.8 MiB)
+    MXW8Tensor   mx_sel_hidden_w_; // [256, 2048] Split-K=8 W8A8 selector hidden projection!
+    DeviceTensor sel_pred_w_;      // GPU-resident Q4_K fallback [248320, 256]
+    DeviceTensor sel_succ_w_;      // GPU-resident Q4_K fallback [248320, 256]
+    uint8_t*     d_sel_pred_fp8_ = nullptr; // Fast coalesced FP8 E4M3 [248320, 256]
+    half*        d_sel_pred_sc_  = nullptr; // Per-row FP16 scale [248320]
+    uint8_t*     d_sel_succ_fp8_ = nullptr; // Fast coalesced FP8 E4M3 [248320, 256] (1x LDG.128/thread!)
+    half*        d_sel_succ_sc_  = nullptr; // Per-row FP16 scale [248320]
 
     // Sliding-window FP16 KV cache on GPU (~10 MiB)
     half* d_k_cache_ = nullptr;
@@ -148,8 +192,11 @@ private:
     float*      d_sel_hid_   = nullptr;
     block_q8_1* d_q8_        = nullptr;
     bool        use_w4a8_    = false;
+    bool        use_w8a8_    = false;
     MXFP8Act    d_mx_2k_;
     MXFP8Act    d_mx_6k_;
+    MXFP8Act    d_mx_10k_;
+    float*      d_w8_part_   = nullptr; // [8, 16, 512] Split-K=8 scratch for W8A8 conv_proj / wkv / sel_hidden!
 
     static constexpr int TOPK_BLOCKS = 512;
     float*   d_tk_part_vals_ = nullptr;
@@ -158,14 +205,16 @@ private:
     int32_t* d_tk_ids_       = nullptr;
 
     // GPU parameters & outputs for 100% graphed propose + inject
-    static constexpr int INJECT_RING = 1024;
+    static constexpr int INJECT_RING  = 1024;
+    static constexpr int PROPOSE_RING = 16;
     int      inject_slot_    = 0;
+    int      propose_slot_   = 0;
     float*   d_mask_embd_    = nullptr; // [D]
     int32_t* d_df_params_    = nullptr; // [5] = {pos, valid_ctx_len, anchor_token, write_prov_kv, inject_pos}
     float*   d_min_conf_     = nullptr; // [1]
     int32_t* d_draft_out_    = nullptr; // [10] = {cur_k, anchor, d0..d6, acc_cum_conf_bits}
-    int32_t* h_df_params_pin_= nullptr; // [5 + INJECT_RING]
-    float*   h_min_conf_pin_ = nullptr; // [1]
+    int32_t* h_df_params_pin_= nullptr; // [4 * PROPOSE_RING + INJECT_RING]
+    float*   h_min_conf_pin_ = nullptr; // [PROPOSE_RING]
     int32_t* h_draft_out_pin_= nullptr; // [10]
 
     // Events for parallel fork/join inside CUDA Graph capture

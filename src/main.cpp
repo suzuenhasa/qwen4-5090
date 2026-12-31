@@ -19,16 +19,22 @@ static void print_usage(const char* prog) {
         "  --engram <path>        Path to shard 2 Engram table GGUF (auto-detected if omitted)\n"
         "  --dflash <path>        Path to Qwen4-35B-A3B-DFlash2 GGUF (100%% GPU speculative drafter)\n"
         "  --dflash-conf <0..1>   Cumulative confidence cutoff (default: 0.25, 0=fixed K)\n"
+        "  --dflash-w4a8          Enable full Blackwell W4A8+W8A8 Tensor-Core DFlash2 drafter (0%% Trunk impact)\n"
+        "  --casd                 Enable CASD-5090 L2-Aware & MoE-Fanout Renewal-Reward speculative horizon\n"
         "  --draft-k <1..7>       Max draft tokens per step (default: 7)\n"
         "  --pld                  Enable zero-cost 4-gram Prompt Lookup Drafting (100%% exact greedy!)\n"
         "  --pld-k <1..15>        Max PLD draft tokens per step (default: 15 in --super/--mx, 7 otherwise)\n"
         "  --chain                Enable adaptive 2-block chained DFlash2 (M<=15 verify in 1 pass under --super/--mx)\n"
         "  --chain-conf <0..1>    Block-1 cumulative confidence threshold to trigger Block 2 (default: 0.30)\n"
+        "  --prefill-batch <N>    Prefill tile batch size (default: 64 in --super/--mx, 8 otherwise)\n"
         "  --no-dflash            Disable DFlash2 speculative decoding (M=1 reference)\n"
         "  --no-engram            Disable Engram n-gram lookup\n"
         "  --no-vram-engram       Keep 10.7 GiB Engram table on host mmap instead of VRAM\n"
         "  --engram-host          Keep 10.7 GiB Engram in zero-copy PCIe pinned host RAM (0 CPU work, saves 10.7 GiB VRAM)\n"
         "  --nvfp4                Enable Blackwell sm_120a native NVFP4 Tensor Cores (auto --engram-host when needed)\n"
+        "  --nv3-moe              Force 3-bit pre-swizzled NV3 Blackwell Tensor-Core MoE (1.31 MiB/exp, +-{0.5,1.5,3,6}!)\n"
+        "  --nv2-moe              Force 2-bit pre-swizzled NV2 Blackwell Tensor-Core MoE (0.94 MiB/exp, 50%% less GDDR7!)\n"
+        "  --no-nv2-moe           Disable automatic NV3/NV2 MoE packing on sub-4-bit GGUF expert tensors\n"
         "  --nvfp4-keep-gu        Hybrid NVFP4: keep 2-bit IQ2 MoE Gate+Up, use NVFP4 for Down + Dense + HC + LMHead\n"
         "  --nvfp4-keep-hc        Keep Hyper-Connections in exact Q8_0/Q6_K under --nvfp4\n"
         "  --nvfp4-keep-lmhead    Keep LMHead in exact Q6_K under --nvfp4\n"
@@ -77,6 +83,8 @@ static void print_stats(const GenerateStats& st, const char* label) {
                     label, st.spec_steps, st.spec_accepted, st.spec_drafted, acc_pct, mean_acc);
         if (st.pld_steps > 0)   std::printf(" | PLD %d steps (+%d acc)", st.pld_steps, st.pld_accepted);
         if (st.chain_steps > 0) std::printf(" | Chain2 %d steps", st.chain_steps);
+        if (st.casd_steps > 0)  std::printf(" | CASD(T0=%.2fms,cg=%.4fms,g=%.2f,U=%.0f)",
+                                            st.casd_T_base, st.casd_c_group, st.casd_gamma, st.mean_moe_grps);
         std::printf("\n");
     }
     if (st.profile.n_calls > 0) {
@@ -218,16 +226,23 @@ int main(int argc, char** argv) {
         else if (a == "--engram") engram_path = need_arg("--engram");
         else if (a == "--dflash") { dflash_path = need_arg("--dflash"); opts.use_dflash = true; }
         else if (a == "--dflash-conf") opts.dflash_min_conf = (float)std::atof(need_arg("--dflash-conf").c_str());
+        else if (a == "--casd") opts.use_casd = true;
+        else if (a == "--tail-pld") opts.use_tail_pld = true;
+        else if (a == "--no-tail-pld") opts.use_tail_pld = false;
         else if (a == "--draft-k") opts.draft_k = std::atoi(need_arg("--draft-k").c_str());
         else if (a == "--pld") opts.use_pld = true;
         else if (a == "--pld-k") opts.pld_max_k = std::atoi(need_arg("--pld-k").c_str());
         else if (a == "--chain") opts.chain_dflash = true;
         else if (a == "--chain-conf") opts.chain_min_conf = (float)std::atof(need_arg("--chain-conf").c_str());
+        else if (a == "--prefill-batch") opts.prefill_batch = std::atoi(need_arg("--prefill-batch").c_str());
         else if (a == "--no-dflash") opts.use_dflash = false;
         else if (a == "--no-engram") opts.use_engram = false;
         else if (a == "--no-vram-engram") allow_vram_engram = false;
         else if (a == "--engram-host") { zerocopy_host_engram = true; allow_vram_engram = false; }
         else if (a == "--nvfp4") { nv_opts.enable = true; nv_opts.fp16_router = true; }
+        else if (a == "--nv3-moe") { nv_opts.enable = true; nv_opts.use_nv3_moe = true; nv_opts.use_nv2_moe = false; }
+        else if (a == "--nv2-moe") { nv_opts.enable = true; nv_opts.use_nv2_moe = true; nv_opts.use_nv3_moe = false; }
+        else if (a == "--no-nv2-moe" || a == "--no-nv3-moe") { nv_opts.use_nv2_moe = false; nv_opts.use_nv3_moe = false; nv_opts.auto_nv_moe = false; }
         else if (a == "--nvfp4-all") { nv_opts.enable = true; nv_opts.fp16_router = true; nv_opts.quant_dense = true; nv_opts.quant_hc = true; }
         else if (a == "--nvfp4-keep-gu") nv_opts.quant_moe_gu = false;
         else if (a == "--nvfp4-keep-hc") nv_opts.quant_hc = false;
@@ -235,8 +250,8 @@ int main(int argc, char** argv) {
         else if (a == "--dflash-nvfp4") nv_opts.dflash_nv_lm = true;
         else if (a == "--mx") { mx_opts.enable = true; }
         else if (a == "--super") {
-            // Super-Hybrid: NVFP4 (ue4m3 block-16) MoE + W8A8 Router + W8A8 HC + W4A8 Dense + W4A8 LMHead!
-            nv_opts.enable = true; nv_opts.quant_moe_gu = true; nv_opts.quant_moe_dn = true;
+            // Super-Hybrid: NVFP4/NV3 (ue4m3 block-16) MoE + W8A8 Router + W8A8 HC + W4A8 Dense + W8A8 PLE + W4A8 LMHead!
+            nv_opts.enable = true; nv_opts.quant_moe_gu = true; nv_opts.quant_moe_dn = true; nv_opts.auto_nv_moe = true;
             nv_opts.quant_dense = false; nv_opts.quant_hc = false; nv_opts.quant_lmhead = false;
             mx_opts.enable = true; mx_opts.quant_moe_gu = false; mx_opts.quant_moe_dn = false;
             mx_opts.quant_router = true; mx_opts.quant_hc = true; mx_opts.quant_dense = true; mx_opts.quant_lmhead = true;
@@ -247,7 +262,9 @@ int main(int argc, char** argv) {
         else if (a == "--mx-keep-router") mx_opts.quant_router = false;
         else if (a == "--mx-keep-lmhead") mx_opts.quant_lmhead = false;
         else if (a == "--dflash-mx") mx_opts.dflash_mx_lm = true;
-        else if (a == "--dflash-w4a8") mx_opts.dflash_w4a8 = true;
+        else if (a == "--dflash-w4a8") { mx_opts.dflash_w4a8 = true; mx_opts.dflash_w8a8 = false; }
+        else if (a == "--dflash-w8a8") { mx_opts.dflash_w8a8 = true; mx_opts.dflash_w4a8 = false; }
+        else if (a == "--no-dflash-w8a8") mx_opts.dflash_w8a8 = false;
         else if (a == "--fp16-router") nv_opts.fp16_router = true;
         else if (a == "--prompt") prompt = need_arg("--prompt");
         else if (a == "--raw") raw_prompt = true;
@@ -323,6 +340,7 @@ int main(int argc, char** argv) {
                 od.temperature = 0.0f;
                 od.stream_stdout = false;
                 od.use_dflash = true;
+                od.use_tail_pld = false;
                 od.dflash_min_conf = c;
                 // Warm all M=2..8 CUDA Graphs for this conf before timing
                 GenerateStats st_w;
@@ -342,18 +360,19 @@ int main(int argc, char** argv) {
                             lbl, match, lim, (match == lim) ? "EXACT" : "DIFF");
             }
             if (model.can_batch16()) {
-                struct ExtSpec { const char* name; float conf; bool chain; float cconf; bool pld; };
+                struct ExtSpec { const char* name; float conf; bool chain; float cconf; bool tail_pld; bool casd; };
                 const ExtSpec exts[] = {
-                    {"DFlash2 C=0.25 + Chain(0.30)",      0.25f, true,  0.30f, false},
-                    {"DFlash2 C=0.25 + Chain(0.15)",      0.25f, true,  0.15f, false},
-                    {"DFlash2 C=0.25 + Chain(0.30) + PLD",0.25f, true,  0.30f, true },
+                    {"DFlash2 C=0.25 + Tail-PLD",               0.25f, false, 0.30f, true,  false},
+                    {"DFlash2 + CASD-5090",                     0.25f, false, 0.30f, false, true },
+                    {"DFlash2 + CASD-5090 + Tail-PLD",          0.25f, false, 0.30f, true,  true },
+                    {"DFlash2 C=0.25 + Chain(0.30)",            0.25f, true,  0.30f, false, false},
                 };
                 for (const auto& ex : exts) {
                     GenerateOptions od = opts;
                     od.temperature = 0.0f; od.stream_stdout = false;
                     od.use_dflash = true; od.dflash_min_conf = ex.conf;
                     od.chain_dflash = ex.chain; od.chain_min_conf = ex.cconf;
-                    od.use_pld = ex.pld;
+                    od.use_tail_pld = ex.tail_pld; od.use_pld = false; od.use_casd = ex.casd;
                     GenerateStats st_w, st_d;
                     od.max_tokens = 64; model.generate(ids, od, st_w);
                     od.max_tokens = opts.max_tokens;
@@ -426,14 +445,14 @@ int main(int argc, char** argv) {
             }
         }
 
-        struct SuitePol { const char* name; bool df; float conf; bool chain; float cconf; bool pld; };
-        std::vector<SuitePol> pols = { {"M=1 Reference", false, 0.0f, false, 0.0f, false} };
+        struct SuitePol { const char* name; bool df; float conf; bool chain; float cconf; bool tail_pld; bool casd; };
+        std::vector<SuitePol> pols = { {"M=1 Reference", false, 0.0f, false, 0.0f, false, false} };
         if (model.has_dflash()) {
-            pols.push_back({"DFlash2 (K<=7, C=0.25)", true, 0.25f, false, 0.0f, false});
-            pols.push_back({"DFlash2 + PLD (6g/4g)",  true, 0.25f, false, 0.0f, true });
+            pols.push_back({"DFlash2 (K<=7, C=0.25)",             true, 0.25f, false, 0.0f,  false, false});
+            pols.push_back({"DFlash2 + CASD-5090 (K<=7)",         true, 0.25f, false, 0.0f,  false, true });
             if (model.can_batch16()) {
-                pols.push_back({"DFlash2 + Chain (M<=15)", true, 0.25f, true, 0.30f, false});
-                pols.push_back({"DFlash2 + Chain + PLD",   true, 0.25f, true, 0.30f, true });
+                pols.push_back({"DFlash2 + Tail-PLD (M<=16)",     true, 0.25f, false, 0.0f,  true,  false});
+                pols.push_back({"DFlash2 + CASD-5090 + Tail-PLD", true, 0.25f, false, 0.0f,  true,  true });
             }
         }
 
@@ -450,7 +469,7 @@ int main(int argc, char** argv) {
                 go.temperature = 0.0f; go.stream_stdout = false;
                 go.use_dflash = p.df; go.dflash_min_conf = p.conf;
                 go.chain_dflash = p.chain; go.chain_min_conf = p.cconf;
-                go.use_pld = p.pld;
+                go.use_tail_pld = p.tail_pld; go.use_pld = false; go.use_casd = p.casd;
                 // Warm graph sizes specific to this task once (cold-capture excluded), then time steady-state!
                 GenerateStats st_w, st;
                 model.generate(enc[ti], go, st_w);
@@ -509,17 +528,17 @@ int main(int argc, char** argv) {
             }
         }
 
-        struct PolicySpec { const char* name; bool use_dflash; float conf; bool chain; float cconf; bool pld; };
+        struct PolicySpec { const char* name; bool use_dflash; float conf; bool chain; float cconf; bool tail_pld; bool casd; };
         std::vector<PolicySpec> policies = {
-            {"No-Spec (M=1 Ref)", false, 0.0f, false, 0.0f, false},
+            {"No-Spec (M=1 Ref)", false, 0.0f, false, 0.0f, false, false},
         };
         if (model.has_dflash()) {
-            policies.push_back({"DFlash2 Fixed K=7", true, 0.0f, false, 0.0f, false});
-            policies.push_back({"DFlash2 C=0.25",    true, 0.25f, false, 0.0f, false});
-            policies.push_back({"DFlash2 C=0.35",    true, 0.35f, false, 0.0f, false});
-            policies.push_back({"DFlash2 C=0.50",    true, 0.50f, false, 0.0f, false});
+            policies.push_back({"DFlash2 Fixed K=7",              true, 0.0f,  false, 0.0f,  false, false});
+            policies.push_back({"DFlash2 C=0.25",                 true, 0.25f, false, 0.0f,  false, false});
+            policies.push_back({"DFlash2 C=0.35",                 true, 0.35f, false, 0.0f,  false, false});
+            policies.push_back({"DFlash2 + CASD-5090",            true, 0.25f, false, 0.0f,  false, true });
             if (model.can_batch16()) {
-                policies.push_back({"DFlash2 C=0.25 + Chain + PLD", true, 0.25f, true, 0.25f, true});
+                policies.push_back({"DFlash2 + CASD-5090 + Tail-PLD", true, 0.25f, false, 0.0f, true, true});
             }
         }
 
@@ -540,7 +559,9 @@ int main(int argc, char** argv) {
                 go.dflash_min_conf = pol.conf;
                 go.chain_dflash    = pol.chain;
                 go.chain_min_conf  = pol.cconf;
-                go.use_pld         = pol.pld;
+                go.use_tail_pld    = pol.tail_pld;
+                go.use_pld         = false;
+                go.use_casd        = pol.casd;
                 GenerateStats st;
                 auto out = model.generate(enc[di], go, st);
                 if (pi == 0) ref_outputs[di] = out;

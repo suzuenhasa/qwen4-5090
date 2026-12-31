@@ -70,7 +70,8 @@ void tok_embd_hc_broadcast(
     float*              d_res_hc,       // [M, hc, D]
     float*              d_embd_out,     // optional [M, D]
     int M, int hc, int D, int vocab_size,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t*      d_M_actual = nullptr);
 
 // Single-row GPU dequant of a quantized embedding table row into float dst[D] (for DFlash2 anchor)
 void tok_embd_lookup_rows(
@@ -90,7 +91,10 @@ void ple_engram_lookup_gpu(
     const uint32_t* d_head_vocab_sz,  // [n_heads]
     float*          d_ple_out,        // [M, n_heads * head_dim]
     int M, int ngram_size, int per_gram, int n_heads, int head_dim, int eos_id,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t*  d_M_actual = nullptr,
+    uint32_t*       out_mxq    = nullptr,
+    uint8_t*        out_mxs    = nullptr);
 
 // -------------------------------------------------------------------------
 // 2. Activation Quantization & 170-SM Quantized / FP Linear Projections
@@ -215,12 +219,14 @@ void ple_gate_value(const float* key, const float* query, const float* value, fl
                     int M, int hc, int D, cudaStream_t stream);
 
 void ple_dilated_conv_silu_add(
-    const float* normed,
-    const float* gated,
-    const half*  conv_w_f16,
-    float*       conv_state,
-    float*       hidden,
-    int M, int C, int K, int dil, cudaStream_t stream);
+    const float*   normed,
+    const float*   gated,
+    const half*    conv_w_f16,
+    float*         conv_state,
+    float*         hidden,
+    int M, int C, int K, int dil, cudaStream_t stream,
+    const float*   conv_state_in = nullptr,
+    const int32_t* d_M_actual    = nullptr);
 
 // -------------------------------------------------------------------------
 // 5. Gated DeltaNet Ops (Fused Conv1d+Prep+Trace & Fused Multi-Layer Replay!)
@@ -264,8 +270,8 @@ void gdn_recurrent_step_v(
 // Fused Multi-Layer Restore + Accepted-Token Replay for ALL 30 Gated DeltaNet layers in 2 launches!
 // Reads directly from snapshot -> replays n_accept tokens in registers -> writes final state ONCE (3x less traffic!).
 void gdn_restore_replay_all_layers(
-    const float* d_state_snap,       // [n_recr, 32, 128, 128]
-    float*       d_state,            // [n_recr, 32, 128, 128]
+    const float* d_state_snap,       // [n_recr, 32, 128, 128] (or nullptr when using FP16 state)
+    float*       d_state,            // [n_recr, 32, 128, 128] (or nullptr when using FP16 state)
     const float* d_conv_state_snap,  // [n_recr, 3, 8192]
     float*       d_conv_state,       // [n_recr, 3, 8192]
     const float* d_trace_qkv_pre,    // [n_recr, max_batch, 8192]
@@ -275,10 +281,12 @@ void gdn_restore_replay_all_layers(
     const float* d_trace_g,          // [n_recr, max_batch, 32]
     const float* d_trace_b,          // [n_recr, max_batch, 32]
     int n_recr, int max_batch, int n_accept,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const half*  d_state_snap_f16 = nullptr,
+    half*        d_state_f16      = nullptr);
 
 // Fused Mega-GDN: Collapses gdn_conv1d_prep_qk_bg + gdn_recurrent_v + gdn_norm_gated_q8 into 1 kernel!
-// Deletes 60 launches/step + ALL intermediate Q/K/V/beta/gate/attn_out global R/W (0.000000e+00 bit-exact!)
+// Supports FP32 or canonicalized FP16 recurrent state, inline MXFP8 epilogue, M=1..64+, and device d_M_actual!
 void gdn_mega_step_q8(
     const float* qkvz,          // [M, 12288]
     const float* ba,            // [M, 64]
@@ -288,17 +296,22 @@ void gdn_mega_step_q8(
     const float* ssm_norm,      // [128]
     float*       conv_state,    // [3, 8192]
     const float* conv_state_in, // optional double-buffer read
-    float*       ssm_state,     // [32, 128, 128]
+    float*       ssm_state,     // [32, 128, 128] (or nullptr if FP16 state)
     const float* ssm_state_in,  // optional double-buffer read
     float*       out_f32,       // optional [M, 4096]
-    block_q8_1*  out_q8,        // [M, 128]
+    block_q8_1*  out_q8,        // optional [M, 128]
     float*       trace_qkv_pre, // optional replay traces
     float*       trace_q,
     float*       trace_k,
     float*       trace_v,
     float*       trace_g,
     float*       trace_b,
-    int M, float eps, cudaStream_t stream);
+    int M, float eps, cudaStream_t stream,
+    half*          ssm_state_f16    = nullptr,
+    const half*    ssm_state_in_f16 = nullptr,
+    uint32_t*      out_mxq          = nullptr,
+    uint8_t*       out_mxs          = nullptr,
+    const int32_t* d_M_actual       = nullptr);
 
 void gdn_norm_gated_q8(
     const float* attn_out,
@@ -333,6 +346,31 @@ void attn_kv_norm_rope_store_i8(
     float freq_base, float eps, cudaStream_t stream,
     const int32_t* d_pos_start = nullptr);
 
+// Fused Full-Attention Q Split+Norm+RoPE + KV Norm+RoPE+INT8 Store + Optional QSA Indexer Store+Pool (1 launch!)
+void attn_qkv_idx_prep(
+    const float*   q_full,
+    const float*   q_norm_w,
+    float*         q_out,
+    float*         gate_out,
+    const float*   k_in,
+    const float*   v_in,
+    int            kv_stride,
+    const float*   k_norm_w,
+    int8_t*        k_cache_i8,
+    half*          k_scale,
+    int8_t*        v_cache_i8,
+    half*          v_scale,
+    const float*   k_idx_raw,
+    int            k_idx_stride,
+    const float*   idx_k_norm_w,
+    half*          k_raw_cache,
+    half*          k_pool_cache,
+    int M, int pos_start, int n_heads, int n_kv_heads, int head_dim,
+    int idx_dim, int kpool, int rope_dims, float freq_base, float eps,
+    cudaStream_t stream,
+    const int32_t* d_pos_start = nullptr,
+    const int32_t* d_M_actual  = nullptr);
+
 void attn_gqa_gated_i8(
     const float*   q,
     const int8_t*  k_cache_i8,
@@ -347,7 +385,10 @@ void attn_gqa_gated_i8(
     int M, int pos_start, int n_heads, int n_kv_heads, int head_dim,
     cudaStream_t stream,
     const int32_t* d_pos_start = nullptr,
-    block_q8_1*    out_q8      = nullptr);
+    block_q8_1*    out_q8      = nullptr,
+    uint32_t*      out_mxq     = nullptr,
+    uint8_t*       out_mxs     = nullptr,
+    const int32_t* d_M_actual  = nullptr);
 
 void qsa_indexer_update_and_select(
     const float* q_idx_raw,
@@ -361,7 +402,11 @@ void qsa_indexer_update_and_select(
     int rope_dims, float freq_base, float eps, cudaStream_t stream,
     const int32_t* d_pos_start = nullptr,
     float*       d_scores_tmp = nullptr,
-    int          scores_stride = 0);
+    int          scores_stride = 0,
+    int          q_idx_stride = 0,
+    int          k_idx_stride = 0,
+    bool         skip_store_pool = false,
+    const int32_t* d_M_actual = nullptr);
 
 // -------------------------------------------------------------------------
 // 7. Pure-VRAM 170-SM MoE & Fused Shared Expert Ops
@@ -403,7 +448,8 @@ void moe_gate_up_silu_f32(
     GGMLType               known_up_type,
     bool                   is_soa = false);
 
-// Fused 32-row/CTA SOA MoE GateUp + SiLU + Inline Q8_1 (DELETES 40 quantize_moe_inter launches + 4x fewer x_q8 loads!)
+// Fused 32-row/CTA Mixed-Pair SOA MoE GateUp + SiLU + Inline Q8_1 / MXFP8 / NVFP4 Epilogue!
+// Deletes all 40 standalone quantize_moe_inter launches + supports all Unsloth v3.5 mixed <GT, UT> pairs!
 void moe_gate_up_silu_q8_soa(
     const ExpertGroupTask* d_groups,
     int                    max_groups,
@@ -413,7 +459,35 @@ void moe_gate_up_silu_q8_soa(
     int                    K,          // 2048
     int                    inter,      // 512
     cudaStream_t           stream,
-    GGMLType               known_type);
+    GGMLType               known_gate_type,
+    GGMLType               known_up_type = GGML_TYPE_F32);
+
+void moe_gate_up_silu_mxfp8_soa(
+    const ExpertGroupTask* d_groups,
+    int                    max_groups,
+    const int32_t*         d_n_groups,
+    const block_q8_1*      x_q8,
+    uint32_t*              inter_mxq,
+    uint8_t*               inter_mxsf,
+    int                    K,
+    int                    inter,
+    cudaStream_t           stream,
+    GGMLType               known_gate_type,
+    GGMLType               known_up_type);
+
+void moe_gate_up_silu_nvfp4_soa(
+    const ExpertGroupTask* d_groups,
+    int                    max_groups,
+    const int32_t*         d_n_groups,
+    const block_q8_1*      x_q8,
+    uint32_t*              inter_nvq,
+    uint8_t*               inter_nvsf,
+    float*                 inter_nvs,
+    int                    K,
+    int                    inter,
+    cudaStream_t           stream,
+    GGMLType               known_gate_type,
+    GGMLType               known_up_type);
 
 // 170-SM Phase 2: 32 rows/CTA (512 CTAs at M=1 = 3.01 waves!), inline SMEM Q8_1 quant of inter_f32 -> atomic-free part_out!
 void moe_down_part_from_f32(

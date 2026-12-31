@@ -317,6 +317,153 @@ int main() {
         cudaFree(dPv); cudaFree(dPi); cudaFree(dOv); cudaFree(dOi); cudaFree(W.ptr); free_act(X);
     }
 
+    // 5. Native 2-Bit Pre-Swizzled Blackwell Tensor-Core NV2 MoE (0.94 MiB/exp, M=5 vs FP32 & M=1 vs M=5 BIT-EXACT!)
+    {
+        const int M = 5, D = 2048, INTER = 512, NE = 12, K_TOP = 8;
+        std::vector<float> hX((size_t)M * D), hWr((size_t)256 * D, 0.0f);
+        for (auto& v : hX) v = nd(rng);
+        for (int m = 0; m < M; ++m) hX[(size_t)m * D + 0] = 15.0f;
+        for (int e = 0; e < NE; ++e)
+            for (int k = 0; k < D; ++k) hWr[(size_t)e * D + k] = nd(rng) * 0.1f;
+        for (int e = NE; e < 256; ++e) hWr[(size_t)e * D + 0] = -100.0f;
+
+        std::vector<std::vector<float>> hWg(NE), hWu(NE), hWd(NE);
+        for (int e = 0; e < NE; ++e) {
+            hWg[e].resize((size_t)INTER * D); hWu[e].resize((size_t)INTER * D); hWd[e].resize((size_t)D * INTER);
+            for (auto& v : hWg[e]) v = nd(rng) * 0.25f;
+            for (auto& v : hWu[e]) v = nd(rng) * 0.25f;
+            for (auto& v : hWd[e]) v = nd(rng) * 0.25f;
+        }
+
+        LayerNVFP4Experts nv2{};
+        nv2.is_nv2         = true;
+        nv2.gate_up_stride = q4k::nv2_matrix_bytes(2 * INTER, D, &nv2.gate_up_q_bytes);
+        nv2.down_stride    = q4k::nv2_matrix_bytes(D, INTER, &nv2.down_q_bytes);
+        CUDA_CHECK(cudaMalloc(&nv2.gate_up_ptr, (size_t)NE * nv2.gate_up_stride));
+        CUDA_CHECK(cudaMalloc(&nv2.down_ptr,    (size_t)NE * nv2.down_stride));
+        CUDA_CHECK(cudaMalloc(&nv2.d_gate_up_scale, NE * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&nv2.d_down_scale,    NE * sizeof(float)));
+        float *dTmpG, *dTmpU, *dTmpD;
+        CUDA_CHECK(cudaMalloc(&dTmpG, (size_t)INTER * D * 4));
+        CUDA_CHECK(cudaMalloc(&dTmpU, (size_t)INTER * D * 4));
+        CUDA_CHECK(cudaMalloc(&dTmpD, (size_t)D * INTER * 4));
+        for (int e = 0; e < NE; ++e) {
+            CUDA_CHECK(cudaMemcpy(dTmpG, hWg[e].data(), hWg[e].size()*4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dTmpU, hWu[e].data(), hWu[e].size()*4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dTmpD, hWd[e].data(), hWd[e].size()*4, cudaMemcpyHostToDevice));
+            q4k::nv2_pack_gate_up_paired(dTmpG, dTmpU, INTER, D,
+                (uint8_t*)nv2.gate_up_ptr + (size_t)e * nv2.gate_up_stride, nv2.d_gate_up_scale + e, 0);
+            q4k::nv2_pack_from_f32(dTmpD, D, INTER,
+                (uint8_t*)nv2.down_ptr + (size_t)e * nv2.down_stride, nv2.d_down_scale + e, 0);
+        }
+        nv2.enabled = true;
+
+        float *dWr32, *dX, *dLog, *dPart, *dPart1; half *dWr16;
+        ExpertGroupTask *dGrps, *dGrps1; int32_t *dNg, *dNg1;
+        CUDA_CHECK(cudaMalloc(&dWr32, hWr.size()*4)); CUDA_CHECK(cudaMemcpy(dWr32, hWr.data(), hWr.size()*4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&dWr16, hWr.size()*2));
+        q4k::f32_to_f16_matrix(dWr32, dWr16, (int64_t)hWr.size(), 0);
+        CUDA_CHECK(cudaMalloc(&dX, hX.size()*4)); CUDA_CHECK(cudaMemcpy(dX, hX.data(), hX.size()*4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&dLog, M * 256 * 4));
+        CUDA_CHECK(cudaMalloc(&dGrps,  M * K_TOP * sizeof(ExpertGroupTask)));
+        CUDA_CHECK(cudaMalloc(&dGrps1, K_TOP * sizeof(ExpertGroupTask)));
+        CUDA_CHECK(cudaMalloc(&dNg, 4)); CUDA_CHECK(cudaMalloc(&dNg1, 4));
+        CUDA_CHECK(cudaMalloc(&dPart,  M * K_TOP * D * 4));
+        CUDA_CHECK(cudaMalloc(&dPart1, K_TOP * D * 4));
+
+        LayerRoutedExperts dummy{};
+        q4k::moe_router_f16_topk_build_groups(dWr16, dX, dLog, dummy, dGrps, dNg, M, K_TOP, 0);
+        NVFP4Act X = alloc_act(D);
+        NVFP4MoEInter inter{};
+        CUDA_CHECK(cudaMalloc(&inter.q,  M * K_TOP * 64 * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&inter.sf, M * K_TOP * 8  * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&inter.s,  M * K_TOP * sizeof(float)));
+        q4k::nvfp4_quantize_f32(dX, X, M, D, 0);
+        q4k::nvfp4_moe_gate_up_silu_quant(dGrps, M * K_TOP, dNg, nv2, X, inter, 0);
+        q4k::nvfp4_moe_down_part(dGrps, M * K_TOP, dNg, nv2, inter, dPart, K_TOP, 0);
+
+        q4k::moe_router_f16_topk_build_groups(dWr16, dX, dLog, dummy, dGrps1, dNg1, 1, K_TOP, 0);
+        q4k::nvfp4_quantize_f32(dX, X, 1, D, 0);
+        q4k::nvfp4_moe_gate_up_silu_quant(dGrps1, K_TOP, dNg1, nv2, X, inter, 0);
+        q4k::nvfp4_moe_down_part(dGrps1, K_TOP, dNg1, nv2, inter, dPart1, K_TOP, 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        int32_t ng = 0; CUDA_CHECK(cudaMemcpy(&ng, dNg, 4, cudaMemcpyDeviceToHost));
+        std::vector<ExpertGroupTask> hGrps(ng);
+        CUDA_CHECK(cudaMemcpy(hGrps.data(), dGrps, ng * sizeof(ExpertGroupTask), cudaMemcpyDeviceToHost));
+        std::vector<float> gotPart(M * K_TOP * D), gotPart1(K_TOP * D), refPart(M * K_TOP * D, 0.0f);
+        CUDA_CHECK(cudaMemcpy(gotPart.data(),  dPart,  gotPart.size()*4,  cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(gotPart1.data(), dPart1, gotPart1.size()*4, cudaMemcpyDeviceToHost));
+
+        for (int gi = 0; gi < ng; ++gi) {
+            int e = hGrps[gi].exp_id;
+            for (int ti = 0; ti < hGrps[gi].n_toks; ++ti) {
+                int m = hGrps[gi].tok_idx[ti], sk = hGrps[gi].slot_k[ti];
+                float wt = hGrps[gi].weight[ti];
+                std::vector<float> hi(INTER);
+                for (int r = 0; r < INTER; ++r) {
+                    double g = 0, u = 0;
+                    for (int k = 0; k < D; ++k) {
+                        g += (double)hWg[e][(size_t)r * D + k] * hX[(size_t)m * D + k];
+                        u += (double)hWu[e][(size_t)r * D + k] * hX[(size_t)m * D + k];
+                    }
+                    hi[r] = (float)((g / (1.0 + std::exp(-g))) * u);
+                }
+                for (int r = 0; r < D; ++r) {
+                    double s = 0;
+                    for (int k = 0; k < INTER; ++k) s += (double)hWd[e][(size_t)r * INTER + k] * hi[k];
+                    refPart[((size_t)m * K_TOP + sk) * D + r] = (float)(s * wt);
+                }
+            }
+        }
+        std::vector<float> got_m0(gotPart.begin(), gotPart.begin() + K_TOP * D);
+        check("NV2 2-Bit TensorCore MoE (0.94 MiB/exp vs FP32)", rel_l2(gotPart, refPart), 0.56f);
+        check("NV2 2-Bit TensorCore MoE M=1 vs M=5 BIT-EXACT", rel_l2(gotPart1, got_m0), 1e-7f);
+
+        // Also test 3-Bit Odd-e2m1 NV3 TensorCore MoE (+-{0.5,1.5,3,6}, 1.31 MiB/exp vs FP32 & M=1 vs M=5 BIT-EXACT!)
+        LayerNVFP4Experts nv3{};
+        nv3.is_nv3         = true;
+        nv3.gate_up_stride = q4k::nv3_matrix_bytes(2 * INTER, D, &nv3.gate_up_q_bytes);
+        nv3.down_stride    = q4k::nv3_matrix_bytes(D, INTER, &nv3.down_q_bytes);
+        CUDA_CHECK(cudaMalloc(&nv3.gate_up_ptr, (size_t)NE * nv3.gate_up_stride));
+        CUDA_CHECK(cudaMalloc(&nv3.down_ptr,    (size_t)NE * nv3.down_stride));
+        CUDA_CHECK(cudaMalloc(&nv3.d_gate_up_scale, NE * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&nv3.d_down_scale,    NE * sizeof(float)));
+        for (int e = 0; e < NE; ++e) {
+            CUDA_CHECK(cudaMemcpy(dTmpG, hWg[e].data(), hWg[e].size()*4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dTmpU, hWu[e].data(), hWu[e].size()*4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dTmpD, hWd[e].data(), hWd[e].size()*4, cudaMemcpyHostToDevice));
+            q4k::nv3_pack_gate_up_paired(dTmpG, dTmpU, INTER, D,
+                (uint8_t*)nv3.gate_up_ptr + (size_t)e * nv3.gate_up_stride, nv3.d_gate_up_scale + e, 0);
+            q4k::nv3_pack_from_f32(dTmpD, D, INTER,
+                (uint8_t*)nv3.down_ptr + (size_t)e * nv3.down_stride, nv3.d_down_scale + e, 0);
+        }
+        nv3.enabled = true;
+
+        q4k::nvfp4_quantize_f32(dX, X, M, D, 0);
+        q4k::nvfp4_moe_gate_up_silu_quant(dGrps, M * K_TOP, dNg, nv3, X, inter, 0);
+        q4k::nvfp4_moe_down_part(dGrps, M * K_TOP, dNg, nv3, inter, dPart, K_TOP, 0);
+
+        q4k::nvfp4_quantize_f32(dX, X, 1, D, 0);
+        q4k::nvfp4_moe_gate_up_silu_quant(dGrps1, K_TOP, dNg1, nv3, X, inter, 0);
+        q4k::nvfp4_moe_down_part(dGrps1, K_TOP, dNg1, nv3, inter, dPart1, K_TOP, 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        CUDA_CHECK(cudaMemcpy(gotPart.data(),  dPart,  gotPart.size()*4,  cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(gotPart1.data(), dPart1, gotPart1.size()*4, cudaMemcpyDeviceToHost));
+        std::vector<float> got3_m0(gotPart.begin(), gotPart.begin() + K_TOP * D);
+        check("NV3 3-Bit Odd-e2m1 TensorCore MoE (1.31 MiB/exp)", rel_l2(gotPart, refPart), 0.36f);
+        check("NV3 3-Bit TensorCore MoE M=1 vs M=5 BIT-EXACT", rel_l2(gotPart1, got3_m0), 1e-7f);
+
+        cudaFree(nv3.gate_up_ptr); cudaFree(nv3.down_ptr); cudaFree(nv3.d_gate_up_scale); cudaFree(nv3.d_down_scale);
+
+        cudaFree(nv2.gate_up_ptr); cudaFree(nv2.down_ptr); cudaFree(nv2.d_gate_up_scale); cudaFree(nv2.d_down_scale);
+        cudaFree(dTmpG); cudaFree(dTmpU); cudaFree(dTmpD);
+        cudaFree(dWr32); cudaFree(dWr16); cudaFree(dX); cudaFree(dLog);
+        cudaFree(dGrps); cudaFree(dGrps1); cudaFree(dNg); cudaFree(dNg1); cudaFree(dPart); cudaFree(dPart1);
+        free_act(X); cudaFree(inter.q); cudaFree(inter.sf); cudaFree(inter.s);
+    }
+
     std::printf("\n=== NVFP4 SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

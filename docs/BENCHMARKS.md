@@ -4,9 +4,10 @@ All measurements below are single-stream (`B=1`) on bare-metal Linux with all 10
 
 ## Test Hardware Notes
 
-Results come from two bare-metal RTX 5090 hosts (clearly separated below so clock differences are never mixed):
-1. **Primary Blackwell `sm_120a` Host (Sections 1–4)**: NVIDIA GeForce RTX 5090 (31.45 GiB usable / 32 GB GDDR7, `sm_120a`, 170 SMs, CUDA 12.9). This rental card was vBIOS/power-capped at **2,490 MHz core / 13,801 MHz memory** (~9.5% below a stock 2,850+ MHz RTX 5090). Measured GDDR7 wire roof via `nsys`: **1,609 GB/s** on fused 510-CTA `W4A8 LMHead + Argmax` (**167.85 us** for 270 MB, 99.3% of the card's wire ceiling).
+Results come from bare-metal RTX 5090 hosts (clearly separated below so clock/TDP differences are never mixed):
+1. **Primary 2,490 MHz Capped Blackwell `sm_120a` Host (Sections 1–4)**: NVIDIA GeForce RTX 5090 (31.45 GiB usable / 32 GB GDDR7, `sm_120a`, 170 SMs, CUDA 12.9). This initial rental card was vBIOS/power-capped at **2,490 MHz core / 13,801 MHz memory** (~9.5% below a stock 2,850+ MHz RTX 5090). Measured GDDR7 wire roof via `nsys`: **1,609 GB/s** on fused 510-CTA `W4A8 LMHead + Argmax` (**167.85 us** for 270 MB, 99.3% of the card's wire ceiling).
 2. **Stock-Clock RTX 5090 Comparison Host (Section 5)**: NVIDIA GeForce RTX 5090 (32,607 MiB GDDR7, `sm_120`, 170 SMs, Driver 595.91.07 / CUDA 12.9) + Intel Xeon Gold 6530, used for the apples-to-apples Exact GGUF `qwen4-5090` vs `qwen4-cuda v16` comparison. Measured fused SOA `Q6_K LMHead + Argmax` (417 MB): **252.2 us** (**1,654 GB/s**, 92.3% of 1,792 GB/s pin peak).
+3. **Unlocked 600W RTX 5090 Host (Section 6 — Current `v4` Blackwell Engine)**: NVIDIA GeForce RTX 5090 (32,607 MiB GDDR7, `sm_120a`, 170 SMs, 600W TDP, up to 3,210 MHz SM / 14,001 MHz memory, Driver 595.112.07 / CUDA 12.9.86). All **114/114** unit & Tensor-Core tests passed with `0` failures and **100% `EXACT` greedy parity** across all 12 benchmark runs.
 
 ---
 
@@ -162,3 +163,73 @@ Measured earlier on an uncapped stock-clock RTX 5090 (Exact GGUF mode, pre-`--su
 | `UD-IQ4_XS` | Warm `DFlash2` (`C=0.50`) | 419.92 tok/s | 754.82 tok/s | 1.80x |
 | `UD-IQ4_XS` | Unseen 4-Domain Aggregate (`C=0.25`) | 293.84 tok/s | 579.43 tok/s | 1.97x |
 | `UD-IQ4_XS` | Unseen 4-Domain Peak (`Unseen-OCP`) | 355.60 tok/s | 675.63 tok/s | 1.90x |
+
+---
+
+## 6. Unlocked 600W RTX 5090 — Blackwell `v4` Engine (`NV3`/`NV2` Tensor-Core MoE, Full Zero-Sync `CASD-5090`, Consensus `Tail-PLD`, `M=64` `NT=4` Prefill)
+
+Measured on an unlocked 600W NVIDIA GeForce RTX 5090 (`sm_120a`, 170 SMs, 32,607 MiB GDDR7, Driver 595.112.07 / CUDA 12.9.86, natural 96 MB hardware L2 LRU `L2-Pin: 0.0 MiB`). All **114/114** unit & Tensor-Core tests (`83` core + `13` NVFP4/`NV3`/`NV2` + `18` MX `W4A8`/`W8A8`) passed, and **100% `EXACT` greedy token parity** was verified on every single speculative row against its own `M=1` reference.
+
+### Architectural Progression (`v1` Baseline `b33fb36` -> `v4` Engine)
+
+| Metric | `v1` Baseline (`b33fb36`) | `v4` Blackwell Engine | Delta |
+| :--- | ---: | ---: | ---: |
+| Model Load + GPU Tensor-Core Quantization | 44.84 s (`UD-IQ4_XS`) | **18.44 – 22.09 s** | **Up to 2.43x faster** |
+| Routed MoE Tensor-Core Formats (`m16n8k64`) | 4-bit `NVFP4` (`1.69 MiB/exp`) + CUDA-core `--nvfp4-keep-gu` | **4-bit `NVFP4` (`1.69 MiB`), 3-bit `NV3` (`1.31 MiB`), 2-bit `NV2` (`0.94 MiB`)** | **Up to -50% MoE `W_q` traffic (100% Tensor Core)** |
+| GDN Recurrent State VRAM (Double-Buffered) | 63.0 MiB (FP32) | **31.5 MiB (Canonical FP16, bit-exact)** | **-50.0%** |
+| Per-Step Fork/Join + Mid-Step Host-GPU Syncs | 180 stream syncs + 1 host D2H sync | **0 stream syncs + 0 mid-step host syncs (`propose_async -> verify`)** | **-100%** |
+| Short-Prompt Prefill (51 tok) | 2,451.1 tok/s | **2,988.3 – 3,194.8 tok/s (15.96 ms)** | **+30.3%** |
+| Long-Prompt Prefill (740 tok, `M=64` `NT=4`) | 2,100.6 tok/s | **2,935.0 tok/s** | **+39.7%** |
+| Pure `M=1` Decode Peak | 378.32 tok/s | **400.42 tok/s** (`UD-IQ1_S --nv2-moe`) / **400.39 tok/s** (`UD-IQ2_XS`) | **+5.8% (broke 400 tok/s!)** |
+| `--bench-suite` Peak Speculative Throughput | 1,321.27 tok/s | **1,654.47 tok/s** (`--nv2-moe`) / **1,512.42 tok/s** (`--nv3-moe`) | **+25.2%** |
+| `--bench-suite` 4-Task Aggregate Throughput | 1,102.46 tok/s | **1,146.09 tok/s** (`UD-IQ4_XS --super --nv3-moe`, `-3.75 GiB` VRAM) | **+4.0% & -3.75 GiB VRAM** |
+| `--bench-unseen` Peak / Aggregate | 744.70 / 624.32 tok/s | **837.12 tok/s** (`UD-IQ2_XS`) / **661.40 tok/s** (`UD-IQ4_XS`) | **+12.4% / +5.9%** |
+
+### 6.1 4-Workload Coding & Agent Suite (`--bench-suite`, max 256 tok/task, 600W RTX 5090)
+
+| Configuration & Policy | VRAM | C++17 RingBuf | Python LRU-TTL | Code Refactor | JSON Rewrite | 4-Task Aggregate | Mean tok/step | Parity |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`UD-IQ1_S --super --nv2-moe`** (`M=1` Ref) | **23.24 GiB** | **400.42** | **398.76** | **388.27** | **384.98** | **393.09 tok/s** | 1.00 | 969 / 969 |
+| `UD-IQ1_S --super --nv2-moe` (`DFlash2 C=0.25`, 0 PLD) | 23.24 GiB | 909.91 | 1,002.42 | 1,114.17 | **1,560.37** | 1,093.63 tok/s | 4.65 | 969 / 969 |
+| `UD-IQ1_S --super --nv2-moe` (`DFlash2 + Tail-PLD`) | 23.24 GiB | 922.12 | 991.66 | 1,087.48 | **1,654.47** | **1,098.43 tok/s** | **4.86** | 969 / 969 |
+| `UD-IQ1_S --super --nv2-moe` (`CASD-5090 + Tail-PLD`) | 23.24 GiB | 907.08 | 976.90 | 1,009.66 | **1,652.35** | 1,066.48 tok/s | 4.71 | 969 / 969 |
+| **`UD-IQ4_XS --super --nv3-moe`** (`M=1` Ref) | 27.05 GiB | 391.65 | 391.51 | 379.66 | 376.83 | 384.71 tok/s | 1.00 | 888 / 888 |
+| `UD-IQ4_XS --super --nv3-moe` (`DFlash2 C=0.25`) | 27.05 GiB | 903.83 | 1,173.31 | **1,232.42** | 1,429.94 | 1,141.25 tok/s | 5.39 | 888 / 888 |
+| `UD-IQ4_XS --super --nv3-moe` (`DFlash2 + CASD-5090`) | 27.05 GiB | 923.72 | 1,171.46 | 1,206.98 | 1,441.08 | **1,146.09 tok/s** | 5.29 | 888 / 888 |
+| `UD-IQ4_XS --super --nv3-moe` (`DFlash2 + Tail-PLD`) | 27.05 GiB | 898.99 | **1,174.51** | 1,199.55 | 1,509.73 | 1,144.33 tok/s | 5.64 | 888 / 888 |
+| `UD-IQ4_XS --super --nv3-moe` (`CASD-5090 + Tail-PLD`) | 27.05 GiB | **925.68** | 1,141.25 | 1,152.75 | **1,512.42** | 1,139.08 tok/s | 5.52 | 888 / 888 |
+| **`UD-IQ2_XS --super`** (Auto `NV3`, `M=1` Ref) | 26.99 GiB | 391.67 | 390.64 | 379.76 | 376.88 | 385.06 tok/s | 1.00 | 958 / 958 |
+| `UD-IQ2_XS --super` (`DFlash2 C=0.25`) | 26.99 GiB | 820.73 | 1,072.64 | 1,202.98 | 1,412.08 | **1,072.32 tok/s** | 4.96 | 958 / 958 |
+| `UD-IQ2_XS --super` (`DFlash2 + CASD-5090`) | 26.99 GiB | 811.82 | 1,054.61 | 1,211.40 | 1,414.14 | 1,065.17 tok/s | 4.83 | 958 / 958 |
+| `UD-IQ2_XS --super` (`CASD-5090 + Tail-PLD`) | 26.99 GiB | 816.19 | 1,046.71 | 1,149.50 | **1,485.60** | 1,062.62 tok/s | 5.07 | 958 / 958 |
+| **`UD-IQ1_S --super`** (Auto `NV3`, `M=1` Ref) | 26.99 GiB | 391.81 | 391.04 | 379.97 | 376.90 | 384.72 tok/s | 1.00 | 942 / 942 |
+| `UD-IQ1_S --super` (`DFlash2 + CASD-5090`) | 26.99 GiB | 764.73 | 1,021.67 | 1,082.73 | 1,402.87 | 1,011.05 tok/s | 4.54 | 942 / 942 |
+| `UD-IQ1_S --super` (`CASD-5090 + Tail-PLD`) | 26.99 GiB | 765.44 | 1,000.00 | 1,052.75 | **1,419.52** | 1,001.56 tok/s | 4.69 | 942 / 942 |
+| **`UD-IQ4_XS --super`** (Full `NVFP4`, `M=1` Ref) | 30.80 GiB | 380.99 | 381.07 | 369.68 | 366.91 | 374.45 tok/s | 1.00 | 893 / 893 |
+| `UD-IQ4_XS --super` (`DFlash2 + CASD-5090`) | 30.80 GiB | 794.91 | 1,163.70 | 1,113.45 | 1,314.78 | 1,043.48 tok/s | 5.10 | 893 / 893 |
+| `UD-IQ4_XS --super` (`DFlash2 + Tail-PLD`) | 30.80 GiB | 836.58 | 1,126.50 | 1,083.85 | 1,322.86 | **1,051.26 tok/s** | 5.51 | 893 / 893 |
+| `UD-IQ4_XS --super` (`CASD-5090 + Tail-PLD`) | 30.80 GiB | 789.25 | 1,124.12 | 1,058.65 | **1,326.25** | 1,023.28 tok/s | 5.31 | 893 / 893 |
+
+### 6.2 4-Domain Unseen-Prompt Suite (`--bench-unseen`, 96 tok/domain = 384 tok, 600W RTX 5090)
+
+| Configuration & Policy | Unseen-OCP | Unseen-Py | Unseen-GWAS | Unseen-Hist | Aggregate (384 tok) | Acceptance | Parity |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `UD-IQ4_XS --super` (`M=1` Ref) | 389.20 | 390.68 | 388.98 | 388.96 | 389.45 tok/s | — | 384 / 384 |
+| `UD-IQ4_XS --super` (`DFlash2 C=0.25`) | 673.47 | 617.83 | **748.60** | 611.61 | 658.52 tok/s | 57.4% | 384 / 384 |
+| `UD-IQ4_XS --super` (`DFlash2 C=0.35`) | **674.62** | 632.91 | 713.87 | **631.05** | **661.40 tok/s** | 65.4% | 384 / 384 |
+| `UD-IQ4_XS --super` (`DFlash2 + CASD-5090`) | 645.99 | **640.86** | 700.51 | 602.29 | 645.55 tok/s | 59.3% | 384 / 384 |
+| `UD-IQ2_XS --super` (Auto `NV3`, `M=1` Ref) | 399.00 | **400.39** | 398.73 | 398.82 | 399.24 tok/s | — | 384 / 384 |
+| `UD-IQ2_XS --super` (`DFlash2 C=0.35`) | 667.15 | 540.09 | 771.59 | 605.44 | **635.10 tok/s** | 56.2% | 384 / 384 |
+| `UD-IQ2_XS --super` (`DFlash2 + CASD-5090`) | 593.85 | 544.06 | 791.81 | **614.35** | 623.77 tok/s | 52.6% | 384 / 384 |
+| `UD-IQ2_XS --super` (`CASD-5090 + Tail-PLD`) | 529.01 | 532.65 | **837.12** | 600.23 | 603.47 tok/s | 42.6% | 384 / 384 |
+| `UD-IQ1_S --super` (Auto `NV3`, `M=1` Ref) | 399.11 | **400.38** | 398.88 | 399.08 | **399.36 tok/s** | — | 384 / 384 |
+| `UD-IQ1_S --super` (`DFlash2 C=0.25`) | **706.39** | 630.41 | 630.76 | 564.29 | **628.98 tok/s** | 46.8% | 384 / 384 |
+| `UD-IQ1_S --super` (`DFlash2 + CASD-5090`) | 687.44 | **641.36** | 624.03 | 551.31 | 622.06 tok/s | 48.3% | 384 / 384 |
+
+### 6.3 Warm C++17 Prompt (`--bench`, 51 prompt tok, 128 output tok, 600W RTX 5090)
+
+| Configuration | 51-tok Prefill | `M=1` Decode | Best Fixed Cutoff | `CASD-5090` | Parity |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `UD-IQ1_S --super` (Auto `NV3`) | **3,194.8 tok/s** (15.96 ms) | **397.26 tok/s** | **853.52 tok/s** (`C=0.35`, 65.9% acc) | **843.91 tok/s** (63.4% acc) | 128 / 128 EXACT |
+| `UD-IQ2_XS --super` (Auto `NV3`) | **3,186.7 tok/s** (16.00 ms) | 397.12 tok/s | 744.50 tok/s (`C=0.35`, 63.0% acc) | 696.13 tok/s (49.7% acc) | 128 / 128 EXACT |
+| `UD-IQ4_XS --super` (Full `NVFP4`) | 2,988.3 tok/s (17.07 ms) | 386.55 tok/s | 758.71 tok/s (`C=0.35`, 56.3% acc) | **786.53 tok/s** (61.6% acc) | 128 / 128 EXACT |

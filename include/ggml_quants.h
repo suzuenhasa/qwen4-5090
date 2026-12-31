@@ -144,6 +144,22 @@ struct block_iq3_s {
 };
 static_assert(sizeof(block_iq3_s) == 110, "block_iq3_s size");
 
+#define IQ1S_DELTA 0.125f
+
+struct block_iq1_s {
+    uint16_t d;
+    uint8_t  qs[QK_K / 8];
+    uint16_t qh[QK_K / 32];
+};
+static_assert(sizeof(block_iq1_s) == 50, "block_iq1_s size");
+
+struct block_iq1_m {
+    uint8_t  qs[QK_K / 8];
+    uint8_t  qh[QK_K / 16];
+    uint8_t  scales[QK_K / 32];
+};
+static_assert(sizeof(block_iq1_m) == 56, "block_iq1_m size");
+
 static constexpr int8_t KVALUES_IQ4NL[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
@@ -166,6 +182,8 @@ inline size_t ggml_type_block_size(GGMLType t) {
         case GGML_TYPE_IQ2_S:   return 256;
         case GGML_TYPE_IQ3_XXS: return 256;
         case GGML_TYPE_IQ3_S:   return 256;
+        case GGML_TYPE_IQ1_S:   return 256;
+        case GGML_TYPE_IQ1_M:   return 256;
         default:                return 1;
     }
 }
@@ -188,6 +206,8 @@ inline size_t ggml_type_byte_size(GGMLType t) {
         case GGML_TYPE_IQ2_S:   return sizeof(block_iq2_s);
         case GGML_TYPE_IQ3_XXS: return sizeof(block_iq3_xxs);
         case GGML_TYPE_IQ3_S:   return sizeof(block_iq3_s);
+        case GGML_TYPE_IQ1_S:   return sizeof(block_iq1_s);
+        case GGML_TYPE_IQ1_M:   return sizeof(block_iq1_m);
         default:                return 0;
     }
 }
@@ -210,6 +230,8 @@ inline const char* ggml_type_name(GGMLType t) {
         case GGML_TYPE_IQ2_S:   return "IQ2_S";
         case GGML_TYPE_IQ3_XXS: return "IQ3_XXS";
         case GGML_TYPE_IQ3_S:   return "IQ3_S";
+        case GGML_TYPE_IQ1_S:   return "IQ1_S";
+        case GGML_TYPE_IQ1_M:   return "IQ1_M";
         default:                return "UNKNOWN";
     }
 }
@@ -499,6 +521,67 @@ inline void dequant_row_host(GGMLType type, const void* src, float* dst, int64_t
                 }
                 qs += 8;
                 signs += 4;
+            }
+        }
+    } else if (type == GGML_TYPE_IQ1_S) {
+        const block_iq1_s* x = (const block_iq1_s*)src;
+        int64_t nb = k / QK_K;
+        for (int64_t i = 0; i < nb; ++i) {
+            float d = fp16_to_fp32_host(x[i].d);
+            const uint8_t* qs = x[i].qs;
+            const uint16_t* qh = x[i].qh;
+            float* y = dst + i * QK_K;
+            for (int ib = 0; ib < QK_K / 32; ++ib) {
+                float dl = d * (float)(2 * ((qh[ib] >> 12) & 7) + 1);
+                float delta = (qh[ib] & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
+                for (int l = 0; l < 4; ++l) {
+                    const int8_t* grid = (const int8_t*)(H_IQ1S_GRID + (qs[l] | (((qh[ib] >> (3 * l)) & 7) << 8)));
+                    for (int j = 0; j < 8; ++j) {
+                        y[j] = dl * ((float)grid[j] + delta);
+                    }
+                    y += 8;
+                }
+                qs += 4;
+            }
+        }
+    } else if (type == GGML_TYPE_IQ1_M) {
+        const block_iq1_m* x = (const block_iq1_m*)src;
+        int64_t nb = k / QK_K;
+        for (int64_t i = 0; i < nb; ++i) {
+            uint16_t sc[4];
+            std::memcpy(sc, x[i].scales, sizeof(sc));
+            uint16_t d16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) | ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u);
+            float d = fp16_to_fp32_host(d16);
+            const uint8_t* qs = x[i].qs;
+            const uint8_t* qh = x[i].qh;
+            float* y = dst + i * QK_K;
+            for (int ib = 0; ib < QK_K / 32; ++ib) {
+                float dl1 = d * (float)(2 * ((sc[ib / 2] >> (6 * (ib % 2) + 0)) & 0x7) + 1);
+                float dl2 = d * (float)(2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 0x7) + 1);
+                uint16_t idx[4] = {
+                    (uint16_t)(qs[0] | ((uint16_t(qh[0]) << 8) & 0x700u)),
+                    (uint16_t)(qs[1] | ((uint16_t(qh[0]) << 4) & 0x700u)),
+                    (uint16_t)(qs[2] | ((uint16_t(qh[1]) << 8) & 0x700u)),
+                    (uint16_t)(qs[3] | ((uint16_t(qh[1]) << 4) & 0x700u)),
+                };
+                float delta[4] = {
+                    (qh[0] & 0x08u) ? -IQ1S_DELTA : IQ1S_DELTA,
+                    (qh[0] & 0x80u) ? -IQ1S_DELTA : IQ1S_DELTA,
+                    (qh[1] & 0x08u) ? -IQ1S_DELTA : IQ1S_DELTA,
+                    (qh[1] & 0x80u) ? -IQ1S_DELTA : IQ1S_DELTA,
+                };
+                for (int l = 0; l < 2; ++l) {
+                    const int8_t* grid = (const int8_t*)(H_IQ1S_GRID + idx[l]);
+                    for (int j = 0; j < 8; ++j) y[j] = dl1 * ((float)grid[j] + delta[l]);
+                    y += 8;
+                }
+                for (int l = 2; l < 4; ++l) {
+                    const int8_t* grid = (const int8_t*)(H_IQ1S_GRID + idx[l]);
+                    for (int j = 0; j < 8; ++j) y[j] = dl2 * ((float)grid[j] + delta[l]);
+                    y += 8;
+                }
+                qs += 4;
+                qh += 2;
             }
         }
     }
